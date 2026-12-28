@@ -97,6 +97,9 @@ class SettingsFragment : Fragment() {
         model.preferences.apply {
             setupAppearance(binding)
             setupBackup(binding)
+            binding.SyncCenter.Title.setText(R.string.sync_center_title)
+            binding.SyncCenter.Value.setText(R.string.sync_center_summary)
+            binding.SyncCenter.root.setOnClickListener { SyncCenterDialog.open(childFragmentManager) }
             setupWebDav(binding)
             setupOneDrive(binding)
             binding.GitHubSync.Title.setText(R.string.github_sync)

@@ -180,6 +180,10 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
+                <include
+                    android:id="@+id/SyncCenter"
+                    layout="@layout/preference" />
+
                 <TextView
                     style="@style/PreferenceHeader"
                     android:layout_width="match_parent"
