@@ -22,7 +22,6 @@ import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
 import cool.hin.memox.data.dao.BaseNoteDao
 import cool.hin.memox.data.dao.CommonDao
-import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.data.sync.SyncStatus
 import cool.hin.memox.data.dao.FolderDao
@@ -64,10 +63,10 @@ import cool.hin.memox.presentation.viewmodel.progress.ExportNotesProgress
 import cool.hin.memox.utils.ActionMode
 import cool.hin.memox.utils.Cache
 import cool.hin.memox.utils.MIME_TYPE_JSON
-import cool.hin.memox.utils.resolveAttachmentFile
-import cool.hin.memox.utils.backup.copyDatabase
-import cool.hin.memox.utils.backup.exportAsZip
 import cool.hin.memox.utils.backup.PendingAttachmentsException
+import cool.hin.memox.utils.backup.copyDatabase
+import cool.hin.memox.utils.backup.exportAsJex
+import cool.hin.memox.utils.backup.exportAsZip
 import cool.hin.memox.utils.backup.exportPdfFile
 import cool.hin.memox.utils.backup.exportPdfFileFolder
 import cool.hin.memox.utils.backup.exportPlainTextFile
@@ -536,52 +535,27 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
             cool.hin.memox.presentation.viewmodel.preference.Constants.PASSWORD_EMPTY,
         onComplete: (() -> Unit)? = null,
     ) {
-        viewModelScope.launch {
-            val exportedNotesAndAttachments =
-                withContext(Dispatchers.IO) {
-                    app.log(TAG, msg = "Exporting backup to '$uri'...")
-                    try {
-                        app.exportAsZip(uri, password = password, backupProgress = progress)
-                    } catch (_: PendingAttachmentsException) {
-                        null
-                    }
-                }
-            if (exportedNotesAndAttachments == null) {
-                app.showToast(R.string.sync_need_local_attachments)
-                return@launch
-            }
-            app.showToast(app.exportedText(exportedNotesAndAttachments))
+        viewModelScope.launch(backupErrorHandler) {
+            val counts = app.exportAsZip(uri, password = password, backupProgress = progress)
+            app.showToast(app.exportedText(counts))
             onComplete?.invoke()
         }
     }
 
     fun exportJex(uri: Uri, onComplete: (() -> Unit)? = null) {
-        viewModelScope.launch {
-            val result =
-                withContext(Dispatchers.IO) {
-                    val notes =
-                        MemoXDatabase.getDatabase(app, observePreferences = false)
-                            .value
-                            .getBaseNoteDao()
-                            .getAllForSync()
-                    if (DeferredAttachments.hasPending(app, notes)) return@withContext null
-                    val built =
-                        cool.hin.memox.data.imports.joplin.JexExporter.build(notes) {
-                            subfolder,
-                            name ->
-                            app.resolveAttachmentFile(subfolder, name)
-                                ?.takeIf { !it.absolutePath.contains("note-protected-cache") }
-                                ?.readBytes()
-                        }
-                    app.contentResolver.openOutputStream(uri)?.use { it.write(built.archive) }
-                    built
-                }
-            if (result == null) {
-                app.showToast(R.string.sync_need_local_attachments)
-                return@launch
-            }
+        viewModelScope.launch(backupErrorHandler) {
+            val result = app.exportAsJex(uri)
             app.showToast(app.getString(R.string.jex_exported, result.exported, result.skippedEncrypted))
             onComplete?.invoke()
+        }
+    }
+
+    private val backupErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is PendingAttachmentsException) {
+            app.showToast(R.string.sync_need_local_attachments)
+        } else {
+            app.log(TAG, throwable = throwable)
+            app.showToast(R.string.something_went_wrong)
         }
     }
 

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.Build
 import android.print.PdfPrintListener
@@ -15,15 +16,16 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
-import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
+import cool.hin.memox.data.imports.joplin.JexExporter
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.Converters
-import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.data.model.toHtml
 import cool.hin.memox.data.model.toJson
 import cool.hin.memox.data.model.toMarkdown
 import cool.hin.memox.data.model.toTxt
+import cool.hin.memox.data.sync.DeferredAttachments
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.presentation.activity.LockedActivity
 import cool.hin.memox.presentation.getQuantityString
 import cool.hin.memox.presentation.view.misc.Progress
@@ -39,22 +41,19 @@ import cool.hin.memox.utils.SUBFOLDER_IMAGES
 import cool.hin.memox.utils.ZipVerificationException
 import cool.hin.memox.utils.copyToLarge
 import cool.hin.memox.utils.createFileSafe
-import cool.hin.memox.utils.getCurrentAudioDirectory
-import cool.hin.memox.utils.getCurrentFilesDirectory
 import cool.hin.memox.utils.getCurrentImagesDirectory
 import cool.hin.memox.utils.getCurrentMediaRoot
 import cool.hin.memox.utils.getExportedPath
+import cool.hin.memox.utils.getPrivateAttachmentsRoot
 import cool.hin.memox.utils.log
 import cool.hin.memox.utils.md5Hash
 import cool.hin.memox.utils.recreateDir
-import cool.hin.memox.utils.resolveAttachmentFile
 import cool.hin.memox.utils.security.decryptDatabase
 import cool.hin.memox.utils.security.getInitializedCipherForDecryption
 import cool.hin.memox.utils.verify
 import cool.hin.memox.utils.wrapWithChooser
 import java.io.File
 import java.io.File.createTempFile
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStreamWriter
@@ -63,7 +62,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.lingala.zip4j.ZipFile
-import net.lingala.zip4j.exception.ZipException
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.CompressionLevel
 import net.lingala.zip4j.model.enums.EncryptionMethod
@@ -75,141 +73,130 @@ typealias NotesAndAttachments = Pair<Int, Int>
 internal class PendingAttachmentsException(context: ContextWrapper) :
     IOException(context.getString(R.string.sync_need_local_attachments))
 
-fun ContextWrapper.exportAsZip(
+suspend fun ContextWrapper.exportAsZip(
     fileUri: Uri,
     compress: Boolean = false,
     password: String = PASSWORD_EMPTY,
     backupProgress: MutableLiveData<Progress>? = null,
     retryOnFail: Boolean = true,
-): NotesAndAttachments {
+): NotesAndAttachments = withContext(Dispatchers.IO) {
     backupProgress?.postValue(BackupProgress(indeterminate = true))
-    val tempFile = createTempFile("export", "tmp", cacheDir)
     try {
-        val zipFile =
-            ZipFile(tempFile, if (password != PASSWORD_EMPTY) password.toCharArray() else null)
-        val zipParameters =
-            ZipParameters().apply {
-                isEncryptFiles = password != PASSWORD_EMPTY
-                if (!compress) {
-                    compressionLevel = CompressionLevel.NO_COMPRESSION
-                }
-                if (isEncryptFiles) {
-                    encryptionMethod = EncryptionMethod.AES
-                }
-            }
-
-        if (DeferredAttachments.queued(this).isNotEmpty()) {
-            val notes = MemoXDatabase.getDatabase(this, observePreferences = false).value.getBaseNoteDao().getAll()
-            if (DeferredAttachments.hasPending(this, notes)) throw PendingAttachmentsException(this)
-        }
-        val (databaseOriginal, databaseCopy) = copyDatabase()
-        zipFile.addFile(databaseCopy, zipParameters.copy(DATABASE_NAME))
-
-        val totalNotes = databaseOriginal.getBaseNoteDao().count()
-        val images = databaseOriginal.getBaseNoteDao().getAllImages().toFileAttachments()
-        val files = databaseOriginal.getBaseNoteDao().getAllFiles().toFileAttachments()
-        val audios = databaseOriginal.getBaseNoteDao().getAllAudios()
-        val totalAttachments = images.count() + files.count() + audios.size
-        backupProgress?.postValue(
-            BackupProgress(
-                0,
-                totalAttachments,
-                countSuffix = getQuantityString(R.plurals.attachments, totalAttachments),
-            )
-        )
-
-        val counter = AtomicInteger(0)
-        images.export(
-            zipFile,
-            zipParameters,
-            SUBFOLDER_IMAGES,
-            this,
-            backupProgress,
-            totalAttachments,
-            counter,
-        )
-        files.export(
-            zipFile,
-            zipParameters,
-            SUBFOLDER_FILES,
-            this,
-            backupProgress,
-            totalAttachments,
-            counter,
-        )
-        audios
-            .asSequence()
-            .flatMap { string -> Converters.jsonToAudios(string) }
-            .forEach { audio ->
-                try {
-                    backupAttachmentFile(
-                        this,
-                        zipFile,
-                        zipParameters,
-                        SUBFOLDER_AUDIOS,
-                        audio.name,
-                    )
-                } catch (exception: Exception) {
-                    log(TAG, throwable = exception)
-                } finally {
-                    backupProgress?.postValue(
-                        BackupProgress(
-                            counter.incrementAndGet(),
-                            totalAttachments,
-                            countSuffix = getQuantityString(R.plurals.attachments, totalAttachments),
-                        )
-                    )
-                }
-            }
+        val tempFile = createTempFile("export", "tmp", cacheDir)
         try {
-            zipFile.verify(databaseCopy)
-        } catch (e: ZipVerificationException) {
-            log(TAG, throwable = e)
-            if (retryOnFail) {
-                zipFile.file.delete()
-                log(TAG, stackTrace = "Retrying to export ZIP to $fileUri...")
-                return exportAsZip(fileUri, compress, password, backupProgress, false)
-            } else {
-                throw IOException(
-                    "exportAsZip failed because created '${zipFile.file}' is not a valid ZIP!"
-                )
-            }
-        }
-        contentResolver.openOutputStream(fileUri)?.use { outputStream ->
-            FileInputStream(zipFile.file).use { inputStream ->
-                inputStream.copyToLarge(outputStream)
-                outputStream.flush()
-            }
-        }
-        // Guard against null/IO issues when immediately reopening fileUri via SAF
-        val sourceMd5 = runCatching { zipFile.file.md5Hash() }.getOrNull()
-        val targetMd5 = runCatching { md5Hash(fileUri) }.getOrNull()
-        if (sourceMd5 == null || targetMd5 == null || !targetMd5.contentEquals(sourceMd5)) {
-            log(TAG, stackTrace = "Exported zipFile '$fileUri' has wrong MD5 hash!")
-            if (retryOnFail) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    try {
-                        contentResolver.delete(fileUri, null)
-                    } catch (e: Exception) {
-                        log(TAG, msg = "Deleting $fileUri failed", throwable = e)
+            val counts = V2SyncService.withWriter {
+                if (DeferredAttachments.queued(this@exportAsZip).isNotEmpty()) {
+                    val notes = MemoXDatabase.getDatabase(this@exportAsZip, observePreferences = false)
+                        .value.getBaseNoteDao().getAll()
+                    if (DeferredAttachments.hasPending(this@exportAsZip, notes)) {
+                        throw PendingAttachmentsException(this@exportAsZip)
                     }
                 }
-                zipFile.file.delete()
-                log(TAG, stackTrace = "Retrying to export ZIP to $fileUri...")
-                return exportAsZip(fileUri, compress, password, backupProgress, false)
-            } else {
-                throw IOException(
-                    "exportAsZip failed because created '$fileUri' has wrong or unverifiable MD5 hash!"
-                )
+                val (_, databaseCopy) = copyDatabase()
+                try {
+                    writeBackupZip(tempFile, databaseCopy, compress, password, backupProgress, retryOnFail)
+                } finally {
+                    SQLiteDatabase.deleteDatabase(databaseCopy)
+                }
             }
+            // The snapshot is immutable now. Slow document providers needn't block sync.
+            val sourceMd5 = tempFile.md5Hash()
+            repeat(if (retryOnFail) 2 else 1) {
+                contentResolver.openOutputStream(fileUri)?.use { output ->
+                    tempFile.inputStream().use { it.copyToLarge(output) }
+                } ?: throw IOException("Cannot open '$fileUri' for backup")
+                val targetMd5 = runCatching { md5Hash(fileUri) }.getOrNull()
+                if (targetMd5 != null && targetMd5.contentEquals(sourceMd5)) return@withContext counts
+            }
+            throw IOException("Backup verification failed for '$fileUri'")
+        } finally {
+            tempFile.delete()
         }
-        zipFile.file.delete()
-        databaseCopy.delete()
-        backupProgress?.postValue(BackupProgress(inProgress = false))
-        return Pair(totalNotes, totalAttachments)
     } finally {
-        tempFile.delete()
+        backupProgress?.postValue(BackupProgress(inProgress = false))
     }
+}
+
+private fun ContextWrapper.writeBackupZip(
+    tempFile: File,
+    databaseCopy: File,
+    compress: Boolean,
+    password: String,
+    backupProgress: MutableLiveData<Progress>?,
+    retryOnFail: Boolean,
+): NotesAndAttachments {
+    // Read the attachment list from the exact database being archived, even during local edits.
+    val attachments = linkedMapOf<String, File>()
+    val totalNotes = SQLiteDatabase.openDatabase(databaseCopy.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+        db.rawQuery("SELECT images, files, audios, protection FROM BaseNote", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val encrypted = Converters.stringToProtection(cursor.getString(3)).isEncrypted
+                fun add(folder: String, name: String) {
+                    val filename = if (encrypted) "$name.enc" else name
+                    attachments.getOrPut("$folder/$filename") { backupAttachment(folder, filename) }
+                }
+                Converters.jsonToFiles(cursor.getString(0)).forEach { add(SUBFOLDER_IMAGES, it.localName) }
+                Converters.jsonToFiles(cursor.getString(1)).forEach { add(SUBFOLDER_FILES, it.localName) }
+                Converters.jsonToAudios(cursor.getString(2)).forEach { add(SUBFOLDER_AUDIOS, it.name) }
+            }
+            cursor.count
+        }
+    }
+    val parameters = ZipParameters().apply {
+        isEncryptFiles = password != PASSWORD_EMPTY
+        if (!compress) compressionLevel = CompressionLevel.NO_COMPRESSION
+        if (isEncryptFiles) encryptionMethod = EncryptionMethod.AES
+    }
+    val total = attachments.size
+    val suffix = backupProgress?.let { getQuantityString(R.plurals.attachments, total) }
+    var canRetry = retryOnFail
+    while (true) {
+        // zip4j updates an existing archive in place. Always start with a fresh one.
+        if (!tempFile.delete()) throw IOException("Cannot prepare temporary ZIP")
+        try {
+            ZipFile(tempFile, if (password != PASSWORD_EMPTY) password.toCharArray() else null).use { zip ->
+                zip.addFile(databaseCopy, parameters.copy(DATABASE_NAME))
+                backupProgress?.postValue(BackupProgress(0, total, countSuffix = suffix))
+                attachments.entries.forEachIndexed { index, (path, file) ->
+                    zip.addFile(file, parameters.copy(path))
+                    backupProgress?.postValue(BackupProgress(index + 1, total, countSuffix = suffix))
+                }
+                zip.verify(databaseCopy)
+            }
+            return totalNotes to total
+        } catch (e: ZipVerificationException) {
+            if (!canRetry) throw IOException("Backup ZIP verification failed", e)
+            canRetry = false
+            log(TAG, throwable = e)
+        }
+    }
+}
+
+internal suspend fun ContextWrapper.exportAsJex(uri: Uri): JexExporter.Result = withContext(Dispatchers.IO) {
+    val result = V2SyncService.withWriter {
+        val notes = MemoXDatabase.getDatabase(this@exportAsJex, observePreferences = false)
+            .value.getBaseNoteDao().getAllForSync()
+        if (DeferredAttachments.hasPending(this@exportAsJex, notes)) {
+            throw PendingAttachmentsException(this@exportAsJex)
+        }
+        JexExporter.build(notes) { folder, name -> backupAttachment(folder, name).readBytes() }
+    }
+    contentResolver.openOutputStream(uri)?.use { it.write(result.archive) }
+        ?: throw IOException("Cannot open '$uri' for JEX export")
+    result
+}
+
+private fun ContextWrapper.backupAttachment(folder: String, name: String): File {
+    if (name.isBlank() || name == "." || name == ".." || '/' in name || '\\' in name) {
+        throw IOException("Invalid attachment name")
+    }
+    // Only persistent roots are backup sources. The viewer may also read decrypted cache files.
+    val current = File(File(getCurrentMediaRoot(), folder), name)
+    if (current.isFile) return current
+    val alternate = if (MemoXPreferences.getInstance(this).dataInPublicFolder.value) {
+        getPrivateAttachmentsRoot()
+    } else externalMediaDirs.firstOrNull() ?: throw PendingAttachmentsException(this)
+    return File(File(alternate, folder), name).takeIf { it.isFile } ?: throw PendingAttachmentsException(this)
 }
 
 fun Context.exportToZip(
@@ -299,60 +286,6 @@ fun ContextWrapper.copyDatabase(
         databaseFile.copyToLarge(dbFile, overwrite = true)
         Pair(database, dbFile)
     }
-}
-
-private fun List<String>.toFileAttachments(): Sequence<FileAttachment> {
-    return asSequence().flatMap { string -> Converters.jsonToFiles(string) }
-}
-
-private fun Sequence<FileAttachment>.export(
-    zipFile: ZipFile,
-    zipParameters: ZipParameters,
-    subfolder: String,
-    context: ContextWrapper,
-    backupProgress: MutableLiveData<Progress>?,
-    total: Int,
-    counter: AtomicInteger,
-) {
-    forEach { file ->
-        try {
-            backupAttachmentFile(context, zipFile, zipParameters, subfolder, file.localName)
-        } catch (exception: Exception) {
-            context.log(TAG, throwable = exception)
-        } finally {
-            backupProgress?.postValue(
-                BackupProgress(
-                    counter.incrementAndGet(),
-                    total,
-                    countSuffix = context.getQuantityString(R.plurals.attachments, total),
-                )
-            )
-        }
-    }
-}
-
-// Try to backup attachment by resolving it according to current/private/public directories.
-// Returns true if the file was found and added to the zip, false if missing.
-private fun backupAttachmentFile(
-    context: ContextWrapper,
-    zipFile: ZipFile,
-    zipParameters: ZipParameters,
-    folder: String,
-    name: String,
-): Boolean {
-    // A protected attachment only exists as `<name>.enc`; export that exact sibling so a restore
-    // keeps the note decryptable. Never export the transient decrypted cache.
-    val encrypted =
-        cool.hin.memox.data.security.NoteCrypto.encryptedAttachmentFile(context, folder, name)
-    if (encrypted.exists()) {
-        zipFile.addFile(encrypted, zipParameters.copy("$folder/$name.enc"))
-        return true
-    }
-    val file = context.resolveAttachmentFile(folder, name)
-    if (file == null || !file.exists()) return false
-    if (file.absolutePath.contains("note-protected-cache")) return false
-    zipFile.addFile(file, zipParameters.copy("$folder/$name"))
-    return true
 }
 
 private fun ZipParameters.copy(fileNameInZip: String? = this.fileNameInZip): ZipParameters {
