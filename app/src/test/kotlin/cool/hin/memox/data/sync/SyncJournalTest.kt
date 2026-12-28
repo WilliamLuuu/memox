@@ -3,11 +3,16 @@ package cool.hin.memox.data.sync
 import android.app.AlarmManager
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import cool.hin.memox.R
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
+import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_ONEDRIVE
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_WEBDAV
 import java.io.IOException
 import java.net.UnknownHostException
+import java.security.GeneralSecurityException
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.After
@@ -28,8 +33,35 @@ class SyncJournalTest {
 
     @After fun reset() {
         SyncRouter.configure(app, PROVIDER_WEBDAV, false, false)
+        SyncRouter.configure(app, PROVIDER_ONEDRIVE, false, false)
         prefs.webdavUsername.save("")
         SyncJournal.clear(app)
+    }
+
+    @Test fun replacedWorkersCannotClearRunningOrCompletedStatus() {
+        val first = SyncStatus.startWorker()
+        val second = SyncStatus.startWorker()
+        val latest = SyncStatus.startWorker()
+        SyncStatus.finishWorker(first, completed = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SyncState.SYNCING, SyncStatus.state.value?.state)
+        SyncStatus.finishWorker(latest, completed = true)
+        SyncStatus.finishWorker(second, completed = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SyncState.COMPLETED, SyncStatus.state.value?.state)
+        SyncStatus.finishWorker(SyncStatus.startWorker(), completed = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SyncState.IDLE, SyncStatus.state.value?.state)
+    }
+
+    @Test fun accountPreparationReportsSanitizedAuthFailure() = runBlocking {
+        SyncRouter.configure(app, PROVIDER_ONEDRIVE, true, false)
+        for (error in listOf(GeneralSecurityException("private key"), SecurityException("private token"))) {
+            SyncJournal.clear(app)
+            val service = V2SyncService(app, PROVIDER_ONEDRIVE) { throw error }
+            assertEquals(SyncResult.Error(app.getString(R.string.sync_center_auth)), service.sync())
+            assertEquals(SyncFailure.AUTH, SyncJournal.latest(app)?.failure)
+        }
     }
 
     @Test fun idleIntervalsGrowAndRearmEvenWithoutExactPermission() {

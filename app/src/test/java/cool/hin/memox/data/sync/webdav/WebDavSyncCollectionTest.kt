@@ -110,6 +110,16 @@ class WebDavSyncCollectionTest {
     }
 
     @Test
+    fun equivalentOriginDeletionAppliesWithoutFullRefresh() {
+        client { _, _ -> 207 to full(file("a.json")) }.list(notes)
+        val store = client { _, _ ->
+            207 to report(status("https://DAV.INVALID:443${dir}a.json", 404), "urn:two")
+        }
+        assertTrue(store.list(notes).isEmpty())
+        assertEquals(listOf("PROPFIND", "REPORT"), methods)
+    }
+
+    @Test
     fun pagedReportsKeepTheLastChangeForEachNameAndExcludeCollections() {
         client { _, _ -> 207 to full(file("a") + file("b")) }.list(notes)
         val more = status(dir, 507, "<error><number-of-matches-within-limits/></error>")

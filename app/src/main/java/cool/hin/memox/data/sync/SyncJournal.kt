@@ -72,12 +72,14 @@ internal object SyncJournal {
 
     fun active(context: Context) = SyncRouter.activeProvider(MemoXPreferences.getInstance(context), automatic = false)
 
+    fun oneDriveTarget(account: String) = "onedrive\u0000$account"
+
     fun target(context: Context): String {
         val prefs = MemoXPreferences.getInstance(context)
         return when (active(context)) {
             PROVIDER_GITHUB -> "github\u0000${prefs.githubRepository.getFreshValue()}\u0000${prefs.githubBranch.getFreshValue()}"
             PROVIDER_WEBDAV -> "webdav\u0000${prefs.webdavUrl.getFreshValue().trimEnd('/')}\u0000${prefs.webdavUsername.getFreshValue()}"
-            PROVIDER_ONEDRIVE -> "onedrive\u0000${OneDriveAuthHelper.syncAccount(context)}"
+            PROVIDER_ONEDRIVE -> oneDriveTarget(OneDriveAuthHelper.syncAccount(context))
             else -> PROVIDER_NONE
         }
     }

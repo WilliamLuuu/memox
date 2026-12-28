@@ -26,25 +26,32 @@ object SyncStatus {
     private val _state = MutableLiveData(SyncUiState(SyncState.IDLE))
     val state: LiveData<SyncUiState> = _state
 
-    fun setSyncing() {
+    private var generation = 0L
+
+    @Synchronized
+    internal fun startWorker(): Long {
+        val run = ++generation
         _state.postValue(SyncUiState(SyncState.SYNCING))
+        return run
     }
 
-    fun setCompleted() {
-        _state.postValue(SyncUiState(SyncState.COMPLETED))
-    }
-
-    fun setIdle() {
-        _state.postValue(SyncUiState(SyncState.IDLE))
+    @Synchronized
+    internal fun finishWorker(run: Long, completed: Boolean) {
+        if (generation != run) return
+        _state.postValue(SyncUiState(if (completed) SyncState.COMPLETED else SyncState.IDLE))
     }
 
     /** 非同步的长任务进行中（转圈 + 自定义文案），如批量压缩存量图片。 */
+    @Synchronized
     fun setBusy(message: String) {
+        generation++
         _state.postValue(SyncUiState(SyncState.SYNCING, message))
     }
 
     /** 非同步的长任务完成（对勾 + 自定义文案），若干秒后自动收起。 */
+    @Synchronized
     fun setDone(message: String) {
+        generation++
         _state.postValue(SyncUiState(SyncState.COMPLETED, message))
     }
 }

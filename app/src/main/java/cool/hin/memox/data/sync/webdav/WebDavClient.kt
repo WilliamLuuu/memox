@@ -383,6 +383,12 @@ internal class WebDavClient(
             }
         }
 
+        private fun URI.effectivePort() = when {
+            port != -1 -> port
+            scheme.equals("https", ignoreCase = true) -> 443
+            else -> 80
+        }
+
         fun memberName(base: URI, href: String): String {
             val uri = try {
                 URI(href)
@@ -395,7 +401,10 @@ internal class WebDavClient(
                 '\u0000' in path || '\uFFFD' in path || uri.query != null || uri.fragment != null ||
                 path.split('/').any { it == "." || it == ".." }) invalidListing()
             val target = base.resolve(uri)
-            if (base.scheme != target.scheme || base.authority != target.authority) invalidListing()
+            if (target.rawUserInfo != null || target.host == null ||
+                !base.scheme.equals(target.scheme, ignoreCase = true) ||
+                !base.host.equals(target.host, ignoreCase = true) ||
+                base.effectivePort() != target.effectivePort()) invalidListing()
             val resolved = target.path.removeSuffix("/")
             if (resolved == base.path.removeSuffix("/")) return ""
             if (!resolved.startsWith(base.path)) invalidListing()

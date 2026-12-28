@@ -1,5 +1,6 @@
 package cool.hin.memox.data.sync
 
+import android.content.Context
 import android.content.ContextWrapper
 import androidx.room.withTransaction
 import cool.hin.memox.R
@@ -25,7 +26,11 @@ import okhttp3.EventListener
 internal enum class SyncMode { BOTH, UPLOAD, DOWNLOAD }
 
 /** UI and workers share one writer. A new transport (and snapshot) is created per operation. */
-internal class V2SyncService(private val context: ContextWrapper, private val provider: String) {
+internal class V2SyncService(
+    private val context: ContextWrapper,
+    private val provider: String,
+    private val ensureAccount: (Context) -> String = OneDriveAuthHelper::ensureSyncAccount,
+) {
     private val prefs = MemoXPreferences.getInstance(context)
     private val database get() = MemoXDatabase.getDatabase(context, observePreferences = false).value
 
@@ -89,21 +94,27 @@ internal class V2SyncService(private val context: ContextWrapper, private val pr
     suspend fun download() = execute(SyncMode.DOWNLOAD)
 
     private suspend fun execute(mode: SyncMode): SyncResult = attempt {
-        if (provider == PROVIDER_ONEDRIVE) OneDriveAuthHelper.ensureSyncAccount(context)
-        val requested = SyncJournal.target(context)
+        var requested = SyncJournal.target(context)
         withWriter {
             checkTarget(requested)
             val traffic = SyncTraffic()
             val summary = try {
+                if (provider == PROVIDER_ONEDRIVE) {
+                    val account = ensureAccount(context)
+                    // Only a legacy sign-in may acquire its first identity during preparation.
+                    if (requested == SyncJournal.oneDriveTarget("")) requested = SyncJournal.oneDriveTarget(account)
+                }
                 val store = createStore(requested, traffic)
                 V2Sync(context, database, store, requested) { checkTarget(requested) }.run(mode)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val report = traffic.report(null, e)
                 if (requested == SyncJournal.target(context)) {
                     if (provider == PROVIDER_GITHUB) prefs.githubSyncFailed.save(true)
-                    SyncJournal.record(context, requested, traffic.report(null, e), changed = false)
+                    SyncJournal.record(context, requested, report, changed = false)
                 }
+                if (report.failure == SyncFailure.AUTH) throw IOException(context.getString(R.string.sync_center_auth))
                 throw e
             }
             checkTarget(requested)
@@ -122,7 +133,7 @@ internal class V2SyncService(private val context: ContextWrapper, private val pr
 
     suspend fun fetchAttachments(uuid: String): Boolean {
         val result = attempt {
-            if (provider == PROVIDER_ONEDRIVE) OneDriveAuthHelper.ensureSyncAccount(context)
+            if (provider == PROVIDER_ONEDRIVE) ensureAccount(context)
             val requested = SyncJournal.target(context)
             withWriter {
                 if (!DeferredAttachments.pending(context, uuid)) return@withWriter

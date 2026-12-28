@@ -52,6 +52,20 @@ class WebDavClientTest {
         """<multistatus xmlns="DAV:">${member(path, collection)}$children</multistatus>"""
 
     @Test
+    fun hrefOriginAllowsEquivalentAuthorityButRejectsCredentialsAndForeignOrigins() {
+        var origin = "HTTPS://DAV.INVALID:443"
+        val store = client { request ->
+            request.respond(207, listing(member("$origin$base$note", "<resourcetype/>")))
+        }
+        assertEquals("a.json", store.list(notes).single().name)
+        for (invalid in listOf("http://dav.invalid:443", "https://dav.invalid:444", "//other.invalid",
+            "https://user@dav.invalid", "//@dav.invalid")) {
+            origin = invalid
+            assertThrows(IOException::class.java) { store.list(notes) }
+        }
+    }
+
+    @Test
     fun connectionAndRepeatedListingsStayReadOnlyAndReflectNewTags() {
         var tag = "one"
         val store = client { request ->

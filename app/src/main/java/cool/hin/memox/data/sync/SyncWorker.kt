@@ -14,7 +14,10 @@ abstract class SyncWorker(context: Context, params: WorkerParameters, private va
     final override suspend fun doWork(): Result {
         val prefs = MemoXPreferences.getInstance(applicationContext)
         if (SyncRouter.autoSyncProvider(prefs) != provider) return Result.success()
-        SyncStatus.setSyncing()
+        val run = synchronized(SyncStatus) {
+            if (isStopped) return Result.success()
+            SyncStatus.startWorker()
+        }
         var completed = false
         try {
             val result = sync(applicationContext as ContextWrapper)
@@ -23,7 +26,7 @@ abstract class SyncWorker(context: Context, params: WorkerParameters, private va
             // The next alarm will try again. Never put provider error details in WorkManager or logs.
             return if (completed) Result.success() else Result.failure()
         } finally {
-            if (completed) SyncStatus.setCompleted() else SyncStatus.setIdle()
+            SyncStatus.finishWorker(run, completed)
         }
     }
 }
