@@ -421,6 +421,36 @@ class MarkdownEditingTest {
         assertEquals(18, body.selectionStart)
     }
 
+    @Test fun wrappingSelectionKeepsRenderedAndOfflineImagesThroughOneUndoAndRedo() {
+        val original = "a${IMAGE_PLACEHOLDER}b$IMAGE_PLACEHOLDER"
+        showBody(original)
+        body.configureSourceActions(activity, isMarkdown = true)
+        val images = listOf(FileAttachment("a.png", "a", "image/png"), FileAttachment("b.png", "b", "image/png"))
+        val (first, second) = body.editableText.bindInlineImages(images)
+        val drawable = android.graphics.drawable.ColorDrawable().apply { setBounds(0, 0, 2, 2) }
+        val rendered = InlineImageSpan(drawable, images.first())
+        body.editableText.attachDownloadedImages(listOf(first to rendered))
+        val history = ChangeHistory()
+        val saved = mutableListOf<List<FileAttachment>>()
+        body.initHistory(history) { saved.add(it.inlineImageAttachments()) }
+        body.setSelection(original.length, 0)
+        body.surroundMarkdown("**", "**", "")
+        assertEquals(listOf(images), saved)
+        assertEquals("**$original**", body.editableText.toString())
+        assertEquals(3, body.editableText.getSpanStart(rendered))
+        assertEquals(5, body.editableText.getSpanStart(second))
+        history.undo()
+        assertEquals(original, body.editableText.toString())
+        assertEquals(1, body.editableText.getSpanStart(rendered))
+        history.redo()
+        assertEquals("**$original**", body.editableText.toString())
+        assertEquals(listOf(images, images, images), saved)
+        val downloaded = InlineImageSpan(drawable, images.last())
+        body.editableText.attachDownloadedImages(listOf(second to downloaded))
+        assertEquals(5, body.editableText.getSpanStart(downloaded))
+        assertEquals(6, body.selectionStart)
+    }
+
     @Test
     fun overflowDoesNotReplaceSelectedTextOrPartiallyInsertPrefixes() {
         showBody("123456")
