@@ -475,13 +475,20 @@ private fun <T> Cursor.toList(convert: (cursor: Cursor) -> T): ArrayList<T> {
     return list
 }
 
-fun Context.importPreferences(jsonFile: Uri, to: SharedPreferences.Editor): Boolean {
+fun Context.importPreferences(
+    jsonFile: Uri,
+    preferences: SharedPreferences,
+    keepLocal: (String) -> Boolean,
+): Boolean {
     try {
         val inputStream: InputStream? = contentResolver.openInputStream(jsonFile)
         val jsonString = inputStream?.bufferedReader()?.use { it.readText() } ?: return false
         val jsonObject = JSONObject(jsonString)
-        to.clear()
+        // Apply the replacement in one commit. A backup must not redirect stored credentials.
+        val to = preferences.edit()
+        preferences.all.keys.forEach { key -> if (!keepLocal(key)) to.remove(key) }
         jsonObject.keys().forEach { key ->
+            if (keepLocal(key)) return@forEach
             when (val value = jsonObject.get(key)) {
                 is Int -> to.putInt(key, value)
                 is Boolean -> to.putBoolean(key, value)

@@ -99,10 +99,12 @@ class SettingsFragment : Fragment() {
             setupBackup(binding)
             setupWebDav(binding)
             setupOneDrive(binding)
-            setupSecurity(binding)
+            if (arguments?.getString(EXTRA_SETTINGS_CATEGORY) == CATEGORY_DATA) {
+                setupSecurity(binding)
+                setupAgentApi(binding)
+            }
             setupSettings(binding)
         }
-        setupAgentApi(binding)
         setupAbout(binding)
         applyCategory(binding)
         return binding.root

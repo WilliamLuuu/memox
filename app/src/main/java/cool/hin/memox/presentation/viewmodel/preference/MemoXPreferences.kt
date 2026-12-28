@@ -192,7 +192,13 @@ class MemoXPreferences private constructor(private val context: Context) {
     val webdavNoteMetaCache =
         StringPreference("webdav_note_meta_cache", preferences, "")
 
-    // Active sync provider: "" (none) | "webdav" | "onedrive"
+    val githubRepository = StringPreference("github_repository", preferences, "")
+    val githubBranch = StringPreference("github_branch", preferences, "main")
+    val githubToken by lazy { StringPreference("github_token", encryptedPreferences, "") }
+    val githubSyncEnabled = BooleanPreference("github_sync_enabled", preferences, false)
+    val githubAutoSync = BooleanPreference("github_auto_sync", preferences, false)
+    val githubLastSyncTime = LongPreference("github_last_sync_time", preferences, 0L)
+    val githubSyncFailed = BooleanPreference("github_sync_failed", preferences, false)
     val syncProvider =
         StringPreference("sync_provider", preferences, PROVIDER_NONE)
 
@@ -340,10 +346,37 @@ class MemoXPreferences private constructor(private val context: Context) {
             timeFormat.value != TimeFormat.NONE
     }
 
+    /** Keep the selected provider and its background work policy in a single preference commit. */
+    internal fun configureSync(provider: String, enabled: Boolean, autoSync: Boolean) {
+        require(provider == PROVIDER_WEBDAV || provider == PROVIDER_ONEDRIVE || provider == PROVIDER_GITHUB)
+        if (!enabled && syncProvider.value != provider) return
+        val active = if (enabled) provider else PROVIDER_NONE
+        preferences.edit(commit = true) {
+            putString("sync_provider", active)
+            putBoolean("webdav_sync_enabled", active == PROVIDER_WEBDAV)
+            putBoolean("webdav_auto_sync", active == PROVIDER_WEBDAV && autoSync)
+            putBoolean("onedrive_sync_enabled", active == PROVIDER_ONEDRIVE)
+            putBoolean("onedrive_auto_sync", active == PROVIDER_ONEDRIVE && autoSync)
+            putBoolean("github_sync_enabled", active == PROVIDER_GITHUB)
+            putBoolean("github_auto_sync", active == PROVIDER_GITHUB && autoSync)
+        }
+        syncProvider.refresh()
+        webdavSyncEnabled.refresh()
+        webdavAutoSync.refresh()
+        onedriveSyncEnabled.refresh()
+        onedriveAutoSync.refresh()
+        githubSyncEnabled.refresh()
+        githubAutoSync.refresh()
+    }
+
+    private fun isSyncSetting(key: String) =
+        key == "sync_provider" || key.startsWith("github_") || key.startsWith("webdav_") ||
+            key.startsWith("onedrive_")
+
     fun toJsonString(): String {
         val jsonObject = JSONObject()
         for ((key, value) in preferences.all) {
-            if (key in listOf(biometricLock.key, iv.key, databaseEncryptionKey.key)) {
+            if (isSyncSetting(key) || key == biometricLock.key || key == iv.key || key == databaseEncryptionKey.key) {
                 continue
             }
             when (value) {
@@ -355,8 +388,8 @@ class MemoXPreferences private constructor(private val context: Context) {
         return jsonObject.toString(4)
     }
 
-    fun import(context: Context, uri: Uri) =
-        context.importPreferences(uri, preferences.edit()).also { reload() }
+    fun import(context: Context, uri: Uri): Boolean =
+        context.importPreferences(uri, preferences, ::isSyncSetting).also { if (it) reload() }
 
     fun reset() {
         preferences.edit().clear().commit()
@@ -406,6 +439,7 @@ class MemoXPreferences private constructor(private val context: Context) {
 
         const val PROVIDER_NONE = ""
         const val PROVIDER_WEBDAV = "webdav"
+        const val PROVIDER_GITHUB = "github"
         const val PROVIDER_ONEDRIVE = "onedrive"
 
         val DEFAULT_EDIT_NOTE_TOP_ACTIONS =
@@ -419,9 +453,7 @@ class MemoXPreferences private constructor(private val context: Context) {
         fun getInstance(context: Context): MemoXPreferences {
             return instance
                 ?: synchronized(this) {
-                    val instance = MemoXPreferences(context)
-                    Companion.instance = instance
-                    return instance
+                    instance ?: MemoXPreferences(context.applicationContext).also { instance = it }
                 }
         }
     }
