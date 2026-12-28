@@ -349,6 +349,7 @@
     <string name="notally" translatable="false">Notally</string>
     <string name="note">Note</string>
     <string name="note_text_too_long_truncated">Text too long, truncated to %1$d characters</string>
+    <string name="markdown_length_limit">Cannot add formatting. The note would exceed %1$d characters.</string>
     <string name="note_too_big_truncating">Note is too big to save, it was truncated to %1$s characters (was: %2$s)</string>
     <string name="notes">Notes</string>
     <plurals name="notes">

@@ -267,20 +267,23 @@ object MarkdownRenderer {
 
     private fun renderTable(table: Node, out: SpannableStringBuilder) {
         val rows = mutableListOf<List<String>>()
-        var row = table.firstChild
-        while (row != null) {
-            if (row is TableRow) {
-                val cells = mutableListOf<String>()
-                var cell = row.firstChild
-                while (cell != null) {
-                    if (cell is TableCell) {
-                        cells.add(plainText(cell).trim())
+        // GFM nests rows under TableHead and TableBody.
+        var section = table.firstChild
+        while (section != null) {
+            var row = section.firstChild
+            while (row != null) {
+                if (row is TableRow) {
+                    val cells = mutableListOf<String>()
+                    var cell = row.firstChild
+                    while (cell != null) {
+                        if (cell is TableCell) cells.add(plainText(cell).trim())
+                        cell = cell.next
                     }
-                    cell = cell.next
+                    rows.add(cells)
                 }
-                rows.add(cells)
+                row = row.next
             }
-            row = row.next
+            section = section.next
         }
         if (rows.isEmpty()) return
         val columns = rows.maxOf { it.size }

@@ -1,6 +1,7 @@
 package cool.hin.memox.presentation.activity.note
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -17,12 +18,15 @@ import android.text.Editable
 import android.text.Spanned
 import android.text.style.URLSpan
 import android.util.Log
+import android.view.KeyEvent
+import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.View.GONE
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.view.ViewGroup.VISIBLE
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -47,6 +51,7 @@ import cool.hin.memox.data.model.Type
 import cool.hin.memox.data.model.generateBaseNote
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.databinding.ActivityEditBinding
+import cool.hin.memox.databinding.DialogInputBinding
 import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
 import cool.hin.memox.presentation.InlineImageSpan
 import cool.hin.memox.presentation.activity.LockedActivity
@@ -70,6 +75,7 @@ import cool.hin.memox.presentation.setLightStatusAndNavBar
 import cool.hin.memox.presentation.setTextSizeSp
 import cool.hin.memox.presentation.setupProgressDialog
 import cool.hin.memox.presentation.setupReminderChip
+import cool.hin.memox.presentation.showAndFocus
 import cool.hin.memox.presentation.showKeyboard
 import cool.hin.memox.presentation.view.misc.NotNullLiveData
 import cool.hin.memox.presentation.view.note.ErrorAdapter
@@ -814,6 +820,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         val textMaxLengthFilter = application.textMaxLengthFilter()
         binding.EnterTitle.filters = textMaxLengthFilter
         binding.EnterBody.filters = textMaxLengthFilter
+        if (canEdit) binding.setupBodySpace()
 
         search.results.mergeSkipFirst(search.resultPos).observe(this) { (amount, pos) ->
             val hasResults = amount > 0
@@ -898,24 +905,12 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     }
 
     private fun promptAddLabel() {
-        val input =
-            android.widget.EditText(this).apply {
-                hint = getString(R.string.add_label)
-                setSingleLine()
+        showNoteLabelDialog { value ->
+            baseModel.insertLabel(value) {
+                if (!notallyModel.labels.contains(value)) notallyModel.labels.add(value)
+                bindLabels()
             }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.add_label)
-            .setView(input)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.save) { _, _ ->
-                val value = input.text.toString().trim()
-                if (value.isEmpty()) return@setPositiveButton
-                baseModel.insertLabel(value) {
-                    if (!notallyModel.labels.contains(value)) notallyModel.labels.add(value)
-                    bindLabels()
-                }
-            }
-            .show()
+        }
     }
 
     internal fun bindFolder() {
@@ -1333,4 +1328,71 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         const val EXTRA_FOLDER_TO = "memox.intent.extra.FOLDER_TO"
         const val EXTRA_INITIAL_SEARCH_QUERY = "memox.intent.extra.INITIAL_SEARCH_QUERY"
     }
+}
+
+internal fun Editable.attachDownloadedImages(spans: List<InlineImageSpan?>) {
+    var index = 0
+    for (position in indices) {
+        if (this[position] != IMAGE_PLACEHOLDER) continue
+        val span = spans.getOrNull(index++) ?: continue
+        if (getSpans(position, position + 1, InlineImageSpan::class.java).isEmpty()) {
+            setSpan(span, position, position + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+}
+
+internal fun ActivityEditBinding.setupBodySpace() {
+    val body = EnterBody
+    val focusEnd = View.OnClickListener {
+        if (body.requestFocus()) {
+            body.setSelection(body.length())
+            body.context.showKeyboard(body)
+        }
+    }
+    ContentLayout.setOnClickListener(focusEnd)
+    BodyEndSpace.setOnClickListener(focusEnd)
+    BodyEndSpace.setOnCreateContextMenuListener { menu, _, _ ->
+        val clipboard = ContextCompat.getSystemService(body.context, ClipboardManager::class.java)
+        if (body.isEnabled && body.keyListener != null && clipboard?.hasPrimaryClip() == true) {
+            menu.add(Menu.NONE, android.R.id.paste, Menu.NONE, android.R.string.paste)
+                .setOnMenuItemClickListener { item ->
+                    if (!body.requestFocus()) return@setOnMenuItemClickListener false
+                    body.setSelection(body.length())
+                    body.onTextContextMenuItem(item.itemId)
+                }
+        }
+    }
+}
+
+internal fun Activity.showNoteLabelDialog(onSave: (String) -> Unit): androidx.appcompat.app.AlertDialog {
+    val binding = DialogInputBinding.inflate(layoutInflater)
+    val input = binding.EditText
+    input.setSingleLine()
+    input.imeOptions = EditorInfo.IME_ACTION_DONE
+    val dialog =
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.add_label)
+            .setView(binding.root)
+            .setCancelButton()
+            .setPositiveButton(R.string.save, null)
+            .showAndFocus(input)
+    val save = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+    save.isEnabled = false
+    input.doAfterTextChanged { save.isEnabled = !it.isNullOrBlank() }
+    // The default AlertDialog button posts its callback, leaving time for a second IME action.
+    save.setOnClickListener {
+        if (!dialog.isShowing || !save.isEnabled) return@setOnClickListener
+        val value = input.text.toString().trim()
+        dialog.dismiss()
+        onSave(value)
+    }
+    input.setOnEditorActionListener { _, action, event ->
+        val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER || event?.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+        if (action != EditorInfo.IME_ACTION_DONE && !enter) return@setOnEditorActionListener false
+        if (event == null || event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            save.performClick()
+        }
+        true
+    }
+    return dialog
 }

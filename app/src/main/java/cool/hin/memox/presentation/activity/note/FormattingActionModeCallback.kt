@@ -24,7 +24,6 @@ class FormattingActionModeCallback(
     override fun onActionItemClicked(mode: ActionMode?, item: MenuItem?) = false
 
     override fun onCreateActionMode(mode: ActionMode?, menu: Menu?): Boolean {
-        editTextView.isActionModeOn = true
         // Try block is there because this will crash on MiUI as Xiaomi has a broken
         // ActionMode implementation
         try {
@@ -60,11 +59,12 @@ class FormattingActionModeCallback(
             )
             return false
         }
+        editTextView.formattingActionMode = mode
         return true
     }
 
     override fun onDestroyActionMode(mode: ActionMode?) {
-        editTextView.isActionModeOn = false
+        if (editTextView.formattingActionMode === mode) editTextView.formattingActionMode = null
     }
 
     companion object {

@@ -339,6 +339,7 @@
     <string name="not_exists">%1$s\' 不存在</string>
     <string name="note">笔记</string>
     <string name="note_text_too_long_truncated">文本过长，缩短到了 %1$d 个字符</string>
+    <string name="markdown_length_limit">添加格式后将超过 %1$d 个字符，已保留原文。</string>
     <string name="note_too_big_truncating">笔记过大无法保存。被缩短到 %1$s 个字符（先前为：%2$s 个）</string>
     <string name="notes">笔记</string>
     <string name="navigation">导航</string>

@@ -27,6 +27,7 @@ class EditTextWithHistoryChange(
         editText.applyWithoutTextWatcher {
             val text = value.getEditableText().withoutSpans<HighlightSpan>()
             setText(text)
+            editText.refreshLinkCards()
             updateModel.invoke(text)
             requestFocus()
             setSelection(value.cursorPos)
