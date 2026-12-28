@@ -10,6 +10,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
+import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.utils.SUBFOLDER_AUDIOS
@@ -36,6 +37,8 @@ class CleanupMissingAttachmentsWorker(appContext: Context, params: WorkerParamet
         val notes = dao.getAll()
         ctx.log(TAG, "Scanning ${notes.size} notes to check for missing attachments...")
         notes.forEach { note ->
+            // Protected files have a different on-disk name. Deferred files are still referenced remotely.
+            if (note.protection.isEncrypted || DeferredAttachments.pending(ctx, note.uuid)) return@forEach
             val originalImages = ArrayList(note.images)
             val originalFiles = ArrayList(note.files)
             val originalAudios = ArrayList(note.audios)

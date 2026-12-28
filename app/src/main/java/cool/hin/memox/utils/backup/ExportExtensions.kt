@@ -15,6 +15,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
+import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.Converters
@@ -71,6 +72,9 @@ private const val TAG = "ExportExtensions"
 
 typealias NotesAndAttachments = Pair<Int, Int>
 
+internal class PendingAttachmentsException(context: ContextWrapper) :
+    IOException(context.getString(R.string.sync_need_local_attachments))
+
 fun ContextWrapper.exportAsZip(
     fileUri: Uri,
     compress: Boolean = false,
@@ -94,6 +98,10 @@ fun ContextWrapper.exportAsZip(
                 }
             }
 
+        if (DeferredAttachments.queued(this).isNotEmpty()) {
+            val notes = MemoXDatabase.getDatabase(this, observePreferences = false).value.getBaseNoteDao().getAll()
+            if (DeferredAttachments.hasPending(this, notes)) throw PendingAttachmentsException(this)
+        }
         val (databaseOriginal, databaseCopy) = copyDatabase()
         zipFile.addFile(databaseCopy, zipParameters.copy(DATABASE_NAME))
 

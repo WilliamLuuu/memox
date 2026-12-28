@@ -22,6 +22,7 @@ import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
 import cool.hin.memox.data.dao.BaseNoteDao
 import cool.hin.memox.data.dao.CommonDao
+import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.data.sync.SyncStatus
 import cool.hin.memox.data.dao.FolderDao
@@ -66,6 +67,7 @@ import cool.hin.memox.utils.MIME_TYPE_JSON
 import cool.hin.memox.utils.resolveAttachmentFile
 import cool.hin.memox.utils.backup.copyDatabase
 import cool.hin.memox.utils.backup.exportAsZip
+import cool.hin.memox.utils.backup.PendingAttachmentsException
 import cool.hin.memox.utils.backup.exportPdfFile
 import cool.hin.memox.utils.backup.exportPdfFileFolder
 import cool.hin.memox.utils.backup.exportPlainTextFile
@@ -538,14 +540,16 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
             val exportedNotesAndAttachments =
                 withContext(Dispatchers.IO) {
                     app.log(TAG, msg = "Exporting backup to '$uri'...")
-                    return@withContext app.exportAsZip(
-                            uri,
-                            password = password,
-                            backupProgress = progress,
-                        )
-                        .also { app.log(TAG, msg = "Finished exporting backup to '$uri'") }
+                    try {
+                        app.exportAsZip(uri, password = password, backupProgress = progress)
+                    } catch (_: PendingAttachmentsException) {
+                        null
+                    }
                 }
-
+            if (exportedNotesAndAttachments == null) {
+                app.showToast(R.string.sync_need_local_attachments)
+                return@launch
+            }
             app.showToast(app.exportedText(exportedNotesAndAttachments))
             onComplete?.invoke()
         }
@@ -560,6 +564,7 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                             .value
                             .getBaseNoteDao()
                             .getAllForSync()
+                    if (DeferredAttachments.hasPending(app, notes)) return@withContext null
                     val built =
                         cool.hin.memox.data.imports.joplin.JexExporter.build(notes) {
                             subfolder,
@@ -571,6 +576,10 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                     app.contentResolver.openOutputStream(uri)?.use { it.write(built.archive) }
                     built
                 }
+            if (result == null) {
+                app.showToast(R.string.sync_need_local_attachments)
+                return@launch
+            }
             app.showToast(app.getString(R.string.jex_exported, result.exported, result.skippedEncrypted))
             onComplete?.invoke()
         }

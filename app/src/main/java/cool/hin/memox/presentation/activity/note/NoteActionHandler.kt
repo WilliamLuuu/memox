@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
+import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.databinding.DialogInputBinding
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.BaseNote
@@ -260,6 +261,10 @@ class NoteActionHandler(
 
     private fun toggleNoteLock() {
         if (!notallyModel.locked) {
+            if (notallyModel.originalNote?.let { DeferredAttachments.pending(activity, it.uuid) } == true) {
+                activity.showToast(R.string.sync_need_local_attachments)
+                return
+            }
             // Locking the note: check if device has secure lock screen
             val keyguardManager =
                 activity.getSystemService(Activity.KEYGUARD_SERVICE)

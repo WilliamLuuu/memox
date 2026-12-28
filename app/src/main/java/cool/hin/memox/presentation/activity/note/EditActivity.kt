@@ -45,10 +45,14 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
 import cool.hin.memox.R
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.data.model.Type
 import cool.hin.memox.data.model.generateBaseNote
+import cool.hin.memox.data.sync.DeferredAttachments
+import cool.hin.memox.data.sync.SyncJournal
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.databinding.ActivityEditBinding
 import cool.hin.memox.databinding.DialogInputBinding
@@ -108,6 +112,7 @@ import cool.hin.memox.utils.textMaxLengthFilter
 import cool.hin.memox.utils.wrapWithChooser
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -134,6 +139,9 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         get() = true
 
     private val autoSaveHandler = Handler(Looper.getMainLooper())
+
+    private var attachmentLoad: Job? = null
+    private var attachmentMessage: Snackbar? = null
 
     private var suppressDraft = false
     private val autoSaveRunnable = Runnable {
@@ -273,6 +281,8 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         savedInstanceState: Bundle?,
         initListeners: Boolean,
     ) {
+        attachmentLoad?.cancel()
+        attachmentMessage?.dismiss()
         changeHistory.reset()
         if (persistedId == null || notallyModel.originalNote == null) {
             notallyModel.setState(id, intent.data == null)
@@ -310,6 +320,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
             showNoteLockScreen()
         } else {
             binding.ScrollView.visibility = VISIBLE
+            loadAttachments()
         }
         setupEditNoteReminderChip()
     }
@@ -1009,9 +1020,49 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         }
     }
 
+    /** Never rebind the body or reset the selection after an asynchronous transfer. */
+    private fun loadAttachments(): Boolean {
+        val uuid = notallyModel.originalNote?.uuid ?: return false
+        if (!DeferredAttachments.pending(application, uuid)) return false
+        if (attachmentLoad?.isActive == true) return true
+        attachmentMessage?.dismiss()
+        val progress = Snackbar.make(binding.root, R.string.sync_download_attachments, Snackbar.LENGTH_INDEFINITE)
+            .setAnchorView(binding.BottomAppBarLayout)
+        attachmentMessage = progress
+        progress.show()
+        attachmentLoad = lifecycleScope.launch {
+            try {
+                val service = V2SyncService(application, SyncJournal.active(application))
+                val loaded = service.fetchAttachments(uuid)
+                if (isFinishing || notallyModel.originalNote?.uuid != uuid) return@launch
+                if (!loaded) {
+                    attachmentMessage = Snackbar.make(binding.root, R.string.sync_pending_attachments, Snackbar.LENGTH_INDEFINITE)
+                        .setAnchorView(binding.BottomAppBarLayout)
+                        .setAction(R.string.sync_retry_attachments) { loadAttachments() }
+                        .also { it.show() }
+                    return@launch
+                }
+                binding.ImagePreview.adapter?.notifyDataSetChanged()
+                fileAdapter.notifyDataSetChanged()
+                audioAdapter.notifyDataSetChanged()
+                val images = notallyModel.images.value
+                if (images.isNotEmpty() && notallyModel.type == Type.NOTE) {
+                    val spans = withContext(Dispatchers.IO) { images.map { notallyModel.loadInlineImageSpan(it) } }
+                    if (notallyModel.originalNote?.uuid == uuid && images == notallyModel.images.value) {
+                        binding.EnterBody.editableText.attachDownloadedImages(spans)
+                    }
+                }
+            } finally {
+                progress.dismiss()
+            }
+        }
+        return true
+    }
+
     private fun setupImages() {
         val imageAdapter =
             PreviewImageAdapter(notallyModel.imageRoot) { position ->
+                if (loadAttachments()) return@PreviewImageAdapter
                 val intent =
                     Intent(this, ViewImageActivity::class.java).apply {
                         putExtra(ViewImageActivity.EXTRA_POSITION, position)
@@ -1064,7 +1115,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun setupFiles() {
         fileAdapter =
             PreviewFileAdapter({ fileAttachment ->
-                if (notallyModel.filesRoot == null) {
+                if (loadAttachments() || notallyModel.filesRoot == null) {
                     return@PreviewFileAdapter
                 }
                 val intent =
@@ -1138,7 +1189,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
 
     private fun setupAudios() {
         audioAdapter = AudioAdapter { position: Int ->
-            if (position != -1) {
+            if (position != -1 && !loadAttachments()) {
                 val audio = notallyModel.audios.value[position]
                 val intent = Intent(this, PlayAudioActivity::class.java)
                 intent.putExtra(PlayAudioActivity.EXTRA_AUDIO, audio)
@@ -1307,6 +1358,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun unlockNoteContent() {
         cool.hin.memox.data.security.SecuritySession.onAuthenticated()
         binding.ScrollView.visibility = VISIBLE
+        loadAttachments()
     }
 
     data class Search(
