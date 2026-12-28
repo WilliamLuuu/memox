@@ -145,7 +145,7 @@ class AgentApiServer(private val context: ContextWrapper) {
     // HTTP plumbing
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun handle(socket: Socket) {
+    internal suspend fun handle(socket: Socket) {
         socket.use { client ->
             client.soTimeout = REQUEST_DEADLINE_MS.toInt()
             val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
