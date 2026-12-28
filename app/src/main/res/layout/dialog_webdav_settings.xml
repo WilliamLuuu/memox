@@ -26,6 +26,13 @@
             android:orientation="vertical"
             android:visibility="gone">
 
+            <TextView
+                android:id="@+id/providerSwitchHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/sync_provider_switch_hint"
+                android:textColor="?attr/colorOnSurfaceVariant" />
+
             <!-- URL -->
             <com.google.android.material.textfield.TextInputLayout
                 android:layout_width="match_parent"
@@ -72,6 +79,7 @@
 
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/webdavPasswordInput"
+                    android:saveEnabled="false"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:inputType="textPassword"

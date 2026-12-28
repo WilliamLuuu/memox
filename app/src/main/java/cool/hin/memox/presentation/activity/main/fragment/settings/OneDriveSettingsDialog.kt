@@ -15,7 +15,7 @@ import cool.hin.memox.R
 import cool.hin.memox.data.sync.SyncResult
 import cool.hin.memox.data.sync.onedrive.OneDriveAuthHelper
 import cool.hin.memox.data.sync.onedrive.OneDriveSyncService
-import cool.hin.memox.data.sync.onedrive.OneDriveSyncWorker
+import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.databinding.DialogOnedriveSettingsBinding
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import kotlinx.coroutines.launch
@@ -65,16 +65,6 @@ class OneDriveSettingsDialog : DialogFragment() {
         if (_binding != null) updateAccountStatus()
     }
 
-    private val syncObserver = Observer<Boolean> {
-        // After returning from the browser sign-in, the enabled/auto-sync flags may have
-        // changed (set by OneDriveAuthHelper on success); reflect them in the switches.
-        if (_binding != null) {
-            binding.onedriveSyncEnabledSwitch.isChecked = preferences.onedriveSyncEnabled.value
-            binding.onedriveAutoSyncSwitch.isChecked = preferences.onedriveAutoSync.value
-            updateSyncOptionsVisibility()
-        }
-    }
-
     override fun onStart() {
         super.onStart()
         // Observe preference changes so the UI auto-refreshes when the async OAuth exchange
@@ -82,8 +72,6 @@ class OneDriveSettingsDialog : DialogFragment() {
         // the token exchange may still be in flight when onResume fires.
         preferences.onedriveAccount.observe(this, accountObserver)
         preferences.onedriveRefreshToken.observe(this, accountObserver)
-        preferences.onedriveSyncEnabled.observe(this, syncObserver)
-        preferences.onedriveAutoSync.observe(this, syncObserver)
     }
 
     private fun loadPreferences() {
@@ -94,21 +82,17 @@ class OneDriveSettingsDialog : DialogFragment() {
         updateAccountStatus()
     }
 
-    private fun savePreferences() {
+    private fun savePreferences(): Boolean {
         val enabling = binding.onedriveSyncEnabledSwitch.isChecked
-        // Mutual exclusion: enabling OneDrive disables WebDAV (and vice-versa).
-        if (enabling && preferences.webdavSyncEnabled.value) {
-            preferences.webdavSyncEnabled.save(false)
-            preferences.webdavAutoSync.save(false)
+        if (enabling && !OneDriveAuthHelper.isLoggedIn(requireContext())) {
+            Toast.makeText(requireContext(), R.string.onedrive_not_signed_in, Toast.LENGTH_SHORT).show()
+            return false
         }
-        preferences.onedriveSyncEnabled.save(enabling)
-        preferences.onedriveAutoSync.save(binding.onedriveAutoSyncSwitch.isChecked)
-        preferences.syncProvider.save(
-            if (enabling) MemoXPreferences.PROVIDER_ONEDRIVE
-            else if (preferences.webdavSyncEnabled.value) MemoXPreferences.PROVIDER_WEBDAV
-            else MemoXPreferences.PROVIDER_NONE
+        SyncRouter.configure(
+            requireContext(), MemoXPreferences.PROVIDER_ONEDRIVE, enabling,
+            binding.onedriveAutoSyncSwitch.isChecked,
         )
-        OneDriveSyncWorker.schedule(requireActivity())
+        return true
     }
 
     private fun setupClickListeners() {
@@ -123,12 +107,9 @@ class OneDriveSettingsDialog : DialogFragment() {
 
         binding.onedriveSignOutButton.setOnClickListener {
             OneDriveAuthHelper.signOut(requireContext())
-            preferences.onedriveSyncEnabled.save(false)
-            preferences.onedriveAutoSync.save(false)
-            if (preferences.syncProvider.value == MemoXPreferences.PROVIDER_ONEDRIVE) {
-                preferences.syncProvider.save(MemoXPreferences.PROVIDER_NONE)
-            }
-            OneDriveSyncWorker.cancel(requireActivity())
+            binding.onedriveSyncEnabledSwitch.isChecked = false
+            binding.onedriveAutoSyncSwitch.isChecked = false
+            updateLastSyncText()
             updateAccountStatus()
             updateSyncOptionsVisibility()
         }
@@ -142,12 +123,12 @@ class OneDriveSettingsDialog : DialogFragment() {
     private fun updateSyncOptionsVisibility() {
         val enabled = binding.onedriveSyncEnabledSwitch.isChecked
         binding.onedriveSyncOptions.visibility = if (enabled) View.VISIBLE else View.GONE
+        binding.providerSwitchHint.visibility = if (preferences.syncProvider.value.isNotEmpty() &&
+            preferences.syncProvider.value != MemoXPreferences.PROVIDER_ONEDRIVE
+        ) View.VISIBLE else View.GONE
     }
 
     private fun updateAccountStatus() {
-        binding.onedriveSyncEnabledSwitch.isChecked = preferences.onedriveSyncEnabled.value
-        binding.onedriveAutoSyncSwitch.isChecked = preferences.onedriveAutoSync.value
-        updateSyncOptionsVisibility()
         val account = preferences.onedriveAccount.value
         if (OneDriveAuthHelper.isLoggedIn(requireContext()) && account.isNotEmpty()) {
             binding.onedriveAccountText.text = getString(R.string.onedrive_signed_in_as, account)
@@ -199,6 +180,7 @@ class OneDriveSettingsDialog : DialogFragment() {
     }
 
     private fun performUpload() {
+        if (!savePreferences()) return
         setStatus(R.string.onedrive_uploading)
         lifecycleScope.launch {
             when (val result = syncService.upload()) {
@@ -229,6 +211,7 @@ class OneDriveSettingsDialog : DialogFragment() {
     }
 
     private fun performDownload() {
+        if (!savePreferences()) return
         setStatus(R.string.onedrive_downloading)
         lifecycleScope.launch {
             when (val result = syncService.download()) {
@@ -250,6 +233,7 @@ class OneDriveSettingsDialog : DialogFragment() {
     }
 
     private fun performSync() {
+        if (!savePreferences()) return
         setStatus(R.string.onedrive_syncing)
         lifecycleScope.launch {
             when (val result = syncService.sync()) {

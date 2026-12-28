@@ -9,6 +9,8 @@ import androidx.security.crypto.MasterKey
 import cool.hin.memox.R
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.Type
+import cool.hin.memox.data.sync.SyncAlarmScheduler
+import cool.hin.memox.data.sync.SyncJournal
 import cool.hin.memox.presentation.viewmodel.preference.Constants.PASSWORD_EMPTY
 import cool.hin.memox.utils.backup.importPreferences
 import cool.hin.memox.utils.toCamelCase
@@ -219,11 +221,6 @@ class MemoXPreferences private constructor(private val context: Context) {
         BooleanPreference("onedrive_auto_sync", preferences, false, R.string.onedrive_auto_sync)
     val onedriveLastSyncTime =
         LongPreference("onedrive_last_sync_time", preferences, 0L)
-    val onedriveDeletedNoteIds =
-        StringSetPreference("onedrive_deleted_note_ids", preferences, setOf())
-    /** 远端 note.json 指纹缓存（JSON），用于跳过未变更笔记的下载。见 SyncMetaCache。 */
-    val onedriveNoteMetaCache =
-        StringPreference("onedrive_note_meta_cache", preferences, "")
     // Transient PKCE/OAuth state for the in-flight sign-in (not user-configurable)
     val onedrivePkceVerifier by lazy {
         StringPreference("onedrive_pkce_verifier", encryptedPreferences, "")
@@ -394,6 +391,19 @@ class MemoXPreferences private constructor(private val context: Context) {
     fun reset() {
         preferences.edit().clear().commit()
         encryptedPreferences.edit().clear().apply()
+        SyncAlarmScheduler.cancel(context)
+        SyncJournal.clear(context)
+        backupPassword.refresh()
+        githubToken.refresh()
+        webdavPassword.refresh()
+        onedriveAccessToken.refresh()
+        onedriveRefreshToken.refresh()
+        onedriveOauthState.refresh()
+        onedrivePkceVerifier.refresh()
+        listOf(syncProvider, githubRepository, githubBranch, githubSyncEnabled, githubAutoSync,
+            githubLastSyncTime, githubSyncFailed, webdavUrl, webdavUsername, webdavSyncEnabled,
+            webdavAutoSync, webdavLastSyncTime, onedriveSyncEnabled, onedriveAutoSync,
+            onedriveLastSyncTime, onedriveAccount, onedriveTokenExpiresAt).forEach { it.refresh() }
         dataInPublicFolder.refresh()
         theme.refresh()
         reload()
@@ -419,7 +429,6 @@ class MemoXPreferences private constructor(private val context: Context) {
                 compressImagesOnInsert,
                 compressExistingImages,
                 maxLabels,
-                backupPassword,
                 autoSaveAfterIdleTime,
                 autoRemoveDeletedNotesAfterDays,
                 editNoteActivityTopActions,

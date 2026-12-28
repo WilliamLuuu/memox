@@ -870,10 +870,9 @@ class SettingsFragment : Fragment() {
             WebDavSettingsDialog()
                 .show(childFragmentManager, WebDavSettingsDialog.TAG)
         }
-        webdavSyncEnabled.observe(viewLifecycleOwner) { enabled ->
+        webdavSyncEnabled.merge(webdavLastSyncTime).observe(viewLifecycleOwner) { (enabled, lastSync) ->
             binding.WebDavSync.Value.text =
                 if (enabled) {
-                    val lastSync = webdavLastSyncTime.value
                     if (lastSync > 0) {
                         val date = java.text.SimpleDateFormat.getDateTimeInstance()
                             .format(java.util.Date(lastSync))
@@ -893,10 +892,9 @@ class SettingsFragment : Fragment() {
             OneDriveSettingsDialog()
                 .show(childFragmentManager, OneDriveSettingsDialog.TAG)
         }
-        onedriveSyncEnabled.observe(viewLifecycleOwner) { enabled ->
+        onedriveSyncEnabled.merge(onedriveLastSyncTime).observe(viewLifecycleOwner) { (enabled, lastSync) ->
             binding.OneDriveSync.Value.text =
                 if (enabled) {
-                    val lastSync = onedriveLastSyncTime.value
                     if (lastSync > 0) {
                         val date = java.text.SimpleDateFormat.getDateTimeInstance()
                             .format(java.util.Date(lastSync))
@@ -905,7 +903,7 @@ class SettingsFragment : Fragment() {
                         getString(R.string.onedrive_last_sync_never)
                     }
                 } else {
-                    getString(R.string.onedrive_not_signed_in)
+                    getString(R.string.disabled)
                 }
         }
     }

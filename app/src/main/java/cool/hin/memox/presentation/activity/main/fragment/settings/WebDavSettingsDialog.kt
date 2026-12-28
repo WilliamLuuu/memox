@@ -10,9 +10,8 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import cool.hin.memox.R
 import cool.hin.memox.data.sync.SyncResult
-import cool.hin.memox.data.sync.onedrive.OneDriveSyncWorker
-import cool.hin.memox.data.sync.webdav.WebDavSyncService
-import cool.hin.memox.data.sync.webdav.WebDavSyncWorker
+import cool.hin.memox.data.sync.SyncRouter
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.databinding.DialogWebdavSettingsBinding
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import kotlinx.coroutines.launch
@@ -28,9 +27,7 @@ class WebDavSettingsDialog : DialogFragment() {
         MemoXPreferences.getInstance(requireContext())
     }
 
-    private val syncService: WebDavSyncService by lazy {
-        WebDavSyncService(requireActivity())
-    }
+    private val syncService get() = V2SyncService.webDav(requireActivity())
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         _binding = DialogWebdavSettingsBinding.inflate(LayoutInflater.from(context))
@@ -63,24 +60,25 @@ class WebDavSettingsDialog : DialogFragment() {
 
     private fun savePreferences() {
         val enabling = binding.webdavSyncEnabledSwitch.isChecked
-        // Mutual exclusion: enabling WebDAV disables OneDrive (and vice-versa).
-        if (enabling && preferences.onedriveSyncEnabled.value) {
-            preferences.onedriveSyncEnabled.save(false)
-            preferences.onedriveAutoSync.save(false)
-            OneDriveSyncWorker.cancel(requireActivity())
+        if (enabling) {
+            val url = binding.webdavUrlInput.text.toString().trim()
+            val username = binding.webdavUsernameInput.text.toString().trim()
+            val password = binding.webdavPasswordInput.text.toString()
+            val changed = url != preferences.webdavUrl.value || username != preferences.webdavUsername.value
+            if (changed || password != preferences.webdavPassword.value) {
+                if (preferences.webdavSyncEnabled.value) {
+                    SyncRouter.configure(requireContext(), MemoXPreferences.PROVIDER_WEBDAV, false, false)
+                }
+                preferences.webdavPassword.save(password)
+                preferences.webdavUrl.save(url)
+                preferences.webdavUsername.save(username)
+                if (changed) preferences.webdavLastSyncTime.save(0L)
+            }
         }
-        preferences.webdavUrl.save(binding.webdavUrlInput.text.toString().trim())
-        preferences.webdavUsername.save(binding.webdavUsernameInput.text.toString().trim())
-        preferences.webdavPassword.save(binding.webdavPasswordInput.text.toString())
-        preferences.webdavSyncEnabled.save(enabling)
-        preferences.webdavAutoSync.save(binding.webdavAutoSyncSwitch.isChecked)
-        preferences.syncProvider.save(
-            if (enabling) MemoXPreferences.PROVIDER_WEBDAV
-            else if (preferences.onedriveSyncEnabled.value) MemoXPreferences.PROVIDER_ONEDRIVE
-            else MemoXPreferences.PROVIDER_NONE
+        SyncRouter.configure(
+            requireContext(), MemoXPreferences.PROVIDER_WEBDAV, enabling,
+            binding.webdavAutoSyncSwitch.isChecked,
         )
-        // Schedule or cancel auto sync based on preferences
-        WebDavSyncWorker.schedule(requireActivity())
     }
 
     private fun setupClickListeners() {
@@ -108,6 +106,9 @@ class WebDavSettingsDialog : DialogFragment() {
     private fun updateSyncOptionsVisibility() {
         val enabled = binding.webdavSyncEnabledSwitch.isChecked
         binding.webdavSyncOptions.visibility = if (enabled) View.VISIBLE else View.GONE
+        binding.providerSwitchHint.visibility = if (preferences.syncProvider.value.isNotEmpty() &&
+            preferences.syncProvider.value != MemoXPreferences.PROVIDER_WEBDAV
+        ) View.VISIBLE else View.GONE
     }
 
     private fun updateLastSyncText() {
@@ -122,13 +123,15 @@ class WebDavSettingsDialog : DialogFragment() {
     }
 
     private fun testConnection() {
-        savePreferences()
+        val url = binding.webdavUrlInput.text.toString().trim()
+        val username = binding.webdavUsernameInput.text.toString().trim()
+        val password = binding.webdavPasswordInput.text.toString()
         setStatus(R.string.webdav_connecting)
         lifecycleScope.launch {
-            when (val result = syncService.testConnection()) {
+            when (val result = V2SyncService.testWebDav(url, username, password)) {
                 is SyncResult.Success -> {
                     setStatus(null)
-                    Toast.makeText(requireContext(), R.string.webdav_success, Toast.LENGTH_SHORT)
+                    Toast.makeText(requireContext(), R.string.sync_connection_success, Toast.LENGTH_SHORT)
                         .show()
                 }
                 is SyncResult.Error -> {

@@ -26,6 +26,13 @@
             android:orientation="vertical"
             android:visibility="gone">
 
+            <TextView
+                android:id="@+id/providerSwitchHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/sync_provider_switch_hint"
+                android:textColor="?attr/colorOnSurfaceVariant" />
+
             <!-- Account status row: shows signed-in account or a Sign in button -->
             <TextView
                 android:id="@+id/onedriveAccountText"

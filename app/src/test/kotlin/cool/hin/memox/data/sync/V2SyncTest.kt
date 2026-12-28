@@ -1,0 +1,705 @@
+package cool.hin.memox.data.sync
+
+import android.app.Application
+import android.content.ContextWrapper
+import java.io.File
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import cool.hin.memox.data.MemoXDatabase
+import cool.hin.memox.data.model.BaseNote
+import cool.hin.memox.data.model.FileAttachment
+import cool.hin.memox.data.model.Folder
+import cool.hin.memox.data.model.Label
+import cool.hin.memox.data.model.NoteTombstone
+import cool.hin.memox.data.model.NoteProtection
+import cool.hin.memox.data.model.ProtectedPayload
+import cool.hin.memox.data.model.EncryptedAttachment
+import cool.hin.memox.data.security.SecuritySession
+import cool.hin.memox.data.sync.webdav.WebDavClient
+import cool.hin.memox.data.model.Type
+import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
+import cool.hin.memox.utils.getCurrentFilesDirectory
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [35])
+class V2SyncTest {
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+    private val db = Room.inMemoryDatabaseBuilder(app, MemoXDatabase::class.java).allowMainThreadQueries().build()
+    private val notes = db.getBaseNoteDao()
+    private val tombstones = db.getTombstoneDao()
+    private val store = MemoryStore()
+    private val meta = "memoX/v2/sync_meta.json"
+    private val labels = "memoX/v2/labels.json"
+    private val folder = "memoX/v2/notes"
+    private fun uuid(i: Int) = "5ed26466-c872-4926-8494-${i.toString().padStart(12, '0')}"
+    private fun path(i: Int) = "$folder/${uuid(i)}.json"
+    private fun remote(i: Int, version: Long = 1, body: String = "abc") =
+        """{"schema":2,"uuid":"${uuid(i)}","type":"NOTE","folder":"NOTES","version":$version,"timestamp":10,"modifiedTimestamp":20,"body":"$body"}"""
+    private fun local(i: Int) = BaseNote(
+        id = 0, type = Type.NOTE, folder = Folder.NOTES, color = BaseNote.COLOR_DEFAULT,
+        title = "", pinned = false, timestamp = 10, modifiedTimestamp = 20, labels = emptyList(),
+        body = "abc", spans = emptyList(), items = emptyList(), images = emptyList(),
+        files = emptyList(), audios = emptyList(), reminders = emptyList(), isPinnedToStatus = false,
+        uuid = uuid(i), version = 1,
+    )
+
+    @After fun close() = db.close()
+
+    private suspend fun sync(mode: SyncMode = SyncMode.BOTH, target: String = "server-a") {
+        V2Sync(app, db, store, target).run(mode)
+    }
+
+    @Test fun coldWarmAndOneRemoteEdit() = runBlocking {
+        repeat(20) { store.seed(path(it), remote(it, body = "x".repeat(1024))) }
+        sync()
+        assertEquals(20, notes.count())
+        assertEquals(20, store.gets.size)
+        val cold = store.bytes
+        store.resetCounts()
+        sync()
+        assertEquals(listOf("memoX/v2", folder), store.lists.sorted())
+        assertEquals(emptyList<String>(), store.gets)
+        assertEquals(emptyList<String>(), store.puts)
+        assertEquals(0, store.bytes)
+        store.seed(path(7), remote(7, 2, "z".repeat(1024)))
+        store.resetCounts()
+        sync()
+        assertEquals(listOf(path(7)), store.gets)
+        assertEquals("z".repeat(1024), notes.getByUuid(uuid(7))!!.body)
+        assertEquals(cold / 20, store.bytes)
+        println("20-note response bodies: cold=$cold B, warm=0 B, edited=${store.bytes} B")
+    }
+
+    @Test fun restoreMissingRowAndInvalidateMissingTagsChangedSizeAndTarget() = runBlocking {
+        store.seed(path(1), remote(1))
+        sync()
+        notes.deleteByUuid(uuid(1))
+        store.resetCounts()
+        sync()
+        assertEquals("abc", notes.getByUuid(uuid(1))!!.body)
+        val tag = store.files.getValue(path(1)).etag
+        store.seed(path(1), remote(1, 2, "longer"), tag)
+        sync()
+        assertEquals("longer", notes.getByUuid(uuid(1))!!.body)
+        store.seed(path(1), remote(1, 3, "second"), tag)
+        sync(target = "server-b")
+        assertEquals("second", notes.getByUuid(uuid(1))!!.body)
+        store.seed(path(1), remote(1, 4, "fourth"), null)
+        sync()
+        store.seed(path(1), remote(1, 5, "latest"), null)
+        sync()
+        assertEquals("latest", notes.getByUuid(uuid(1))!!.body)
+    }
+
+    @Test fun localEditWritesOnlyChangedJsonAndReusesKnownAttachment() = runBlocking {
+        val file = app.getCurrentFilesDirectory().resolve("test.bin").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val note = local(3).copy(files = listOf(FileAttachment(file.name, file.name, "application/octet-stream")))
+        val id = notes.insert(note)
+        db.getLabelDao().insert(Label("label", 1))
+        sync()
+        val attachment = "memoX/v2/attachments/files/test.bin"
+        assertArrayEquals(file.readBytes(), store.files.getValue(attachment).bytes)
+        val tag = store.files.getValue(path(3)).etag
+        store.resetCounts()
+        notes.insert(note.copy(id = id, version = 2, body = "updated"))
+        sync()
+        assertEquals(listOf(path(3)), store.puts)
+        assertEquals(tag, store.lastIfMatch)
+        assertEquals("updated", JSONObject(store.files.getValue(path(3)).bytes.decodeToString()).getString("body"))
+        store.resetCounts()
+        sync()
+        assertEquals("Unexpected GET requests", emptyList<String>(), store.gets)
+        assertEquals("Unexpected PUT requests", emptyList<String>(), store.puts)
+        file.delete()
+        sync(SyncMode.DOWNLOAD)
+        assertArrayEquals(byteArrayOf(1, 2, 3), file.readBytes())
+    }
+
+    @Test fun deletionIsAcknowledgedOnlyAfterSuccessfulPublicationAndNotResent() = runBlocking {
+        store.seed(path(1), remote(1))
+        tombstones.upsert(NoteTombstone(uuid(1), 50, 1))
+        store.failFinish = true
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+        store.failFinish = false
+        sync()
+        assertFalse(tombstones.get(uuid(1))!!.pendingRemote)
+        assertFalse(store.files.containsKey(path(1)))
+        assertEquals(uuid(1), JSONObject(store.files.getValue(meta).bytes.decodeToString()).getJSONArray("tombstones").getJSONObject(0).getString("uuid"))
+        store.resetCounts()
+        sync()
+        assertTrue(store.puts.isEmpty() && store.deletes.isEmpty() && store.gets.isEmpty())
+    }
+
+    @Test fun incompleteSnapshotDoesNotDeleteOrPublish() = runBlocking {
+        notes.insert(local(1))
+        store.seed(meta, """{"schema":2,"tombstones":[{"uuid":"${uuid(1)}","deletedAt":40,"version":1}]}""")
+        store.seed(path(2), "bad json")
+        assertTrue(runCatching { sync() }.isFailure)
+        assertEquals("abc", notes.getByUuid(uuid(1))!!.body)
+        assertTrue(store.puts.isEmpty() && store.deletes.isEmpty())
+        store.seed(path(2), remote(2))
+        sync()
+        assertNull(notes.getByUuid(uuid(1)))
+        assertNotNull(notes.getByUuid(uuid(2)))
+    }
+
+    @Test fun labelMergePreservesRemoteChangesAndAvoidsNoOpWrites() = runBlocking {
+        val prefs = MemoXPreferences.getInstance(app)
+        store.seed(labels, """{"labels":["shared"],"hiddenLabels":["shared"]}""")
+        sync()
+        assertTrue(db.getLabelDao().exists("shared"))
+        assertEquals(setOf("shared"), prefs.labelsHidden.value)
+        assertTrue(store.puts.isEmpty())
+        prefs.labelsHidden.save(emptySet())
+        sync()
+        assertEquals(0, JSONObject(store.files.getValue(labels).bytes.decodeToString()).getJSONArray("hiddenLabels").length())
+        store.resetCounts()
+        sync()
+        assertEquals("Unexpected GET requests", emptyList<String>(), store.gets)
+        assertEquals("Unexpected PUT requests", emptyList<String>(), store.puts)
+    }
+
+    @Test fun webDavWarmSyncUsesOnlyTwoListingsAndLocalEditSkipsBodyRead() = runBlocking {
+        val requests = mutableListOf<String>()
+        var wireBody = remote(1, body = "text".repeat(1024))
+        var revision = 1
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val name = request.url.encodedPath.removePrefix("/dav/")
+            val route = "${request.method} $name"
+            requests.add(route)
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("fixture")
+            fun member(href: String, fields: String) = """<response><href>/dav/$href</href><propstat><prop>$fields</prop><status>HTTP/1.1 200 OK</status></propstat></response>"""
+            val data = when (route) {
+                "PROPFIND memoX/v2/", "PROPFIND $folder/" -> {
+                    response.code(207)
+                    val parent = member(name, "<resourcetype><collection/></resourcetype>")
+                    val note = if (name == "$folder/") member(path(1),
+                        "<resourcetype/><getetag>\"$revision\"</getetag><getcontentlength>${wireBody.toByteArray().size}</getcontentlength>") else ""
+                    """<multistatus xmlns="DAV:">$parent$note</multistatus>"""
+                }
+                "GET ${path(1)}" -> {
+                    response.code(200).header("ETag", "\"$revision\"")
+                    wireBody
+                }
+                "PUT ${path(1)}" -> {
+                    assertEquals("\"$revision\"", request.header("If-Match"))
+                    wireBody = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+                    response.code(204).header("ETag", "\"${++revision}\"")
+                    ""
+                }
+                else -> error("Unexpected $route")
+            }
+            response.body(data.toResponseBody()).build()
+        }.build()
+        suspend fun runDav() {
+            val dav = WebDavClient("https://dav.invalid/dav/", "user", "test", http)
+            V2Sync(app, db, dav, "dav-1").run(SyncMode.BOTH)
+        }
+        val lists = listOf("PROPFIND memoX/v2/", "PROPFIND $folder/")
+        runDav()
+        assertEquals(lists + "GET ${path(1)}", requests)
+        requests.clear()
+        runDav()
+        assertEquals(lists, requests)
+        requests.clear()
+        notes.insert(notes.getByUuid(uuid(1))!!.copy(body = "revision", version = 2))
+        runDav()
+        assertEquals(lists + "PUT ${path(1)}", requests)
+        assertEquals("revision", JSONObject(wireBody).getString("body"))
+    }
+
+    @Test fun sameClockColorAndFolderUpdatesPropagateInBothDirections() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.updateColor(longArrayOf(id), "#aabbcc")
+        sync()
+        val encoded = JSONObject(store.files.getValue(path(1)).bytes.decodeToString())
+        assertEquals("#aabbcc", encoded.getString("color"))
+        store.seed(path(1), encoded.put("folderId", "project").toString())
+        sync()
+        assertEquals("project", notes.getByUuid(uuid(1))!!.folderId)
+        assertTrue(db.getFolderDao().exists("project"))
+    }
+
+    @Test fun concurrentOfflineEditsKeepBothCopiesWithoutRepeatedUploads() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "local", version = 2))
+        store.seed(path(1), remote(1, 2, "remote"))
+        sync()
+        assertEquals("remote", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(setOf("remote", "local"), notes.getAllForSync().map { it.body }.toSet())
+        assertEquals(2, store.files.keys.count { it.startsWith("$folder/") })
+        store.resetCounts()
+        sync()
+        assertEquals("Unexpected GET requests", emptyList<String>(), store.gets)
+        assertEquals("Unexpected PUT requests", emptyList<String>(), store.puts)
+        assertEquals(2, notes.count())
+    }
+
+    @Test fun failedConditionalWriteKeepsBothVersionsAndReportsConflict() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "my edit", version = 2))
+        store.beforePut = { store.seed(path(1), remote(1, 3, "other edit")) }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertEquals("my edit", notes.getByUuid(uuid(1))!!.body)
+        assertEquals("other edit", notes.getAllForSync().single { it.id != id }.body)
+        assertEquals("other edit", JSONObject(store.files.getValue(path(1)).bytes.decodeToString()).getString("body"))
+        store.beforePut = null
+        sync()
+        assertEquals("other edit", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(listOf("my edit", "other edit"), notes.getAllForSync().map { it.body }.sorted())
+        assertEquals(2, store.files.keys.count { it.startsWith("$folder/") })
+        store.resetCounts()
+        sync()
+        assertTrue(store.gets.isEmpty() && store.puts.isEmpty())
+    }
+
+    @Test fun conditionalCreateRaceKeepsLocalWinnerAndJustOneConflictOnRetry() = runBlocking {
+        notes.insert(local(1).copy(body = "local winner", version = 4))
+        store.beforePut = { store.seed(path(1), remote(1, 3, "cloud edit")) }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        store.beforePut = null
+        sync()
+        assertEquals("local winner", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(listOf("cloud edit", "local winner"), notes.getAllForSync().map { it.body }.sorted())
+        assertEquals(2, store.files.keys.count { it.startsWith("$folder/") })
+    }
+
+    @Test fun newerRemoteEditSupersedesAPendingDeletion() = runBlocking {
+        tombstones.upsert(NoteTombstone(uuid(1), 15, 1))
+        store.seed(path(1), remote(1, 2, "saved"))
+        sync()
+        assertNull(tombstones.get(uuid(1)))
+        assertEquals("saved", notes.getByUuid(uuid(1))!!.body)
+        assertTrue(store.deletes.isEmpty())
+    }
+
+    @Test fun protectedDeletionStaysPendingUntilUnlockedAndNoPlaintextIsUploaded() = runBlocking {
+        val binary = app.getCurrentFilesDirectory().resolve("secure.bin")
+        binary.writeText("secret")
+        binary.resolveSibling("secure.bin.enc").writeBytes(byteArrayOf(9, 7, 6))
+        val note = local(1).copy(
+            locked = true, protection = NoteProtection.ENCRYPTED, body = "",
+            files = listOf(FileAttachment("secure.bin", "test", "application/octet-stream")),
+            payload = ProtectedPayload(keyId = uuid(1), wrappedLocal = "wrapped", bodyNonce = "nonce",
+                bodyCiphertext = "sealed", metadataMac = "mac",
+                attachments = mapOf("secure.bin" to EncryptedAttachment("nonce", 3))),
+        )
+        notes.insert(note)
+        sync()
+        val file = "memoX/v2/attachments/files/secure.bin"
+        assertFalse(store.files.containsKey(file))
+        assertArrayEquals(byteArrayOf(9, 7, 6), store.files.getValue("$file.enc").bytes)
+        assertFalse(store.files.getValue(path(1)).bytes.decodeToString().contains("secret"))
+        notes.deleteByUuid(uuid(1))
+        tombstones.upsert(NoteTombstone(uuid(1), 30, 1, protectedContent = true))
+        SecuritySession.lock()
+        sync()
+        assertTrue(store.files.containsKey(path(1)))
+        assertFalse(store.files.containsKey(meta))
+        assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+        try {
+            SecuritySession.onAuthenticated()
+            sync()
+            assertFalse(store.files.containsKey(path(1)))
+            assertFalse(store.files.containsKey("$file.enc"))
+            assertFalse(tombstones.get(uuid(1))!!.pendingRemote)
+        } finally {
+            SecuritySession.lock()
+        }
+    }
+
+    @Test fun incompleteAttachmentAndChangedLocalStateAbortRestoration() = runBlocking {
+        val id = notes.insert(local(1))
+        val incoming = JSONObject(remote(1, 2, "server")).put("files",
+            """[{"localName":"missing.bin","mimeType":"application/octet-stream"}]""")
+        store.seed(path(1), incoming.toString())
+        assertTrue(runCatching { sync() }.isFailure)
+        assertEquals("abc", notes.getByUuid(uuid(1))!!.body)
+        store.seed(path(1), remote(1, 2, "server"))
+        store.beforeFinish = { runBlocking { notes.insert(local(1).copy(id = id, body = "unsent", version = 3)) } }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertEquals("unsent", notes.getByUuid(uuid(1))!!.body)
+    }
+
+    @Test fun uploadCannotHideRemoteChangesFromNextMerge() = runBlocking {
+        notes.insert(local(1))
+        sync()
+        store.seed(path(1), remote(1, 2, "from server"))
+        sync(SyncMode.UPLOAD)
+        assertEquals("abc", notes.getByUuid(uuid(1))!!.body)
+        sync()
+        assertEquals("from server", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(1, notes.count())
+    }
+
+    @Test fun deletingOneReferenceKeepsSharedFilesOnBothSides() = runBlocking {
+        val file = app.getCurrentFilesDirectory().resolve("shared.bin").apply { writeText("keep") }
+        val files = listOf(FileAttachment(file.name, file.name, "application/octet-stream"))
+        notes.insert(local(1).copy(files = files))
+        notes.insert(local(2).copy(files = files))
+        sync()
+        store.seed(meta, """{"schema":2,"tombstones":[{"uuid":"${uuid(1)}","deletedAt":40,"version":1}]}""")
+        sync()
+        assertNull(notes.getByUuid(uuid(1)))
+        assertEquals("keep", file.readText())
+        assertEquals("keep", store.files.getValue("memoX/v2/attachments/files/shared.bin").bytes.decodeToString())
+    }
+
+    @Test fun higherLocalVersionKeepsOriginalIdentityAndRemoteConflictIsPublished() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "edited", version = 3))
+        store.seed(path(1), remote(1, 2, "cloud"))
+        sync()
+        assertEquals("edited", JSONObject(store.files.getValue(path(1)).bytes.decodeToString()).getString("body"))
+        val copy = notes.getAllForSync().single { it.id != id }
+        assertEquals("cloud", JSONObject(store.files.getValue("$folder/${copy.uuid}.json").bytes.decodeToString()).getString("body"))
+    }
+
+    @Test fun refusedDeleteRemainsPendingUntilRetry() = runBlocking {
+        store.seed(path(1), remote(1))
+        tombstones.upsert(NoteTombstone(uuid(1), 50, 1))
+        store.failDelete = true
+        assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+        assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+        assertTrue(store.files.containsKey(path(1)))
+        store.failDelete = false
+        sync()
+        assertFalse(tombstones.get(uuid(1))!!.pendingRemote)
+        assertFalse(store.files.containsKey(path(1)))
+    }
+
+    @Test fun corruptedIndexAndManualUploadCannotEraseRemoteOnlyNotes() = runBlocking {
+        store.seed(path(1), remote(1))
+        sync()
+        app.cacheDir.resolve("v2-sync-index.json").writeText("broken")
+        store.resetCounts()
+        sync()
+        assertEquals(listOf(path(1)), store.gets)
+        notes.deleteByUuid(uuid(1))
+        notes.insert(local(2))
+        sync(SyncMode.UPLOAD)
+        assertNull(notes.getByUuid(uuid(1)))
+        assertTrue(store.files.containsKey(path(1)) && store.files.containsKey(path(2)))
+        assertTrue(store.deletes.isEmpty())
+    }
+
+    @Test fun disconnectedDevicesMergeConcurrentChangesDeleteAndRecoverFromBackup() = runBlocking {
+        val second = object : ContextWrapper(app) {
+            override fun getCacheDir(): File = File(app.cacheDir, "device-b").apply { mkdirs() }
+        }
+        val other = Room.inMemoryDatabaseBuilder(second, MemoXDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val otherNotes = other.getBaseNoteDao()
+            suspend fun syncOther() = V2Sync(second, other, store, "server-a").run(SyncMode.BOTH)
+            val id = notes.insert(local(1))
+            assertEquals(1, V2Sync(app, db, store, "server-a").run(SyncMode.BOTH).uploaded)
+            assertEquals(1, syncOther().downloaded)
+            store.offline = true
+            otherNotes.insert(otherNotes.getByUuid(uuid(1))!!.copy(body = "B", version = 2))
+            notes.insert(local(1).copy(id = id, body = "A", version = 3))
+            assertTrue(runCatching { syncOther() }.exceptionOrNull() is IOException)
+            assertEquals("B", otherNotes.getByUuid(uuid(1))!!.body)
+            store.offline = false
+            sync()
+            syncOther()
+            sync()
+            assertEquals(setOf("A", "B"), notes.getAllForSync().map { it.body }.toSet())
+            assertEquals(notes.getAllForSync().associate { it.uuid to it.body },
+                otherNotes.getAllForSync().associate { it.uuid to it.body })
+            val backup = otherNotes.getByUuid(uuid(1))!!
+            notes.deleteByUuid(uuid(1))
+            tombstones.upsert(NoteTombstone(uuid(1), 50, 3))
+            store.offline = true
+            assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+            assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+            store.offline = false
+            sync()
+            assertTrue(syncOther().changed)
+            assertNull(otherNotes.getByUuid(uuid(1)))
+            otherNotes.insert(backup.copy(id = 0, modifiedTimestamp = 60, version = 4))
+            syncOther()
+            sync()
+            assertEquals("A", notes.getByUuid(uuid(1))!!.body)
+            assertNull(tombstones.get(uuid(1)))
+            store.resetCounts()
+            assertFalse(syncOther().changed)
+            assertFalse(V2Sync(app, db, store, "server-a").run(SyncMode.BOTH).changed)
+            assertTrue(store.puts.isEmpty() && store.gets.isEmpty() && store.deletes.isEmpty())
+        } finally {
+            other.close()
+        }
+    }
+
+    @Test fun lostWebDavDeletionReplyDoesNotResurrectNoteOrLoseOfflineEdits() = runBlocking {
+        val peer = object : ContextWrapper(app) {
+            override fun getCacheDir() = File(app.cacheDir, "http-peer").apply { mkdirs() }
+            override fun getSharedPreferences(name: String?, mode: Int) = app.getSharedPreferences("peer-$name", mode)
+        }
+        val peerDb = Room.inMemoryDatabaseBuilder(peer, MemoXDatabase::class.java).allowMainThreadQueries().build()
+        val peerNotes = peerDb.getBaseNoteDao()
+        try {
+            LoopbackDav().use { dav ->
+                suspend fun pullPush(context: ContextWrapper, database: MemoXDatabase): SyncSummary {
+                    val traffic = SyncTraffic()
+                    val result = V2Sync(context, database, dav.client(context.cacheDir, traffic), dav.url).run(SyncMode.BOTH)
+                    val report = traffic.report(result, null)
+                    assertTrue(report.sentBytes > 0 && report.receivedBytes > 0)
+                    return result
+                }
+                suspend fun a() = pullPush(app, db)
+                suspend fun b() = pullPush(peer, peerDb)
+                val initial = local(1)
+                val id = notes.insert(initial)
+                assertEquals(1, a().uploaded)
+                assertEquals(1, b().downloaded)
+                dav.disconnected = true
+                notes.insert(initial.copy(id = id, body = "甲", version = 3))
+                peerNotes.insert(peerNotes.getByUuid(uuid(1))!!.copy(body = "乙", version = 2))
+                assertTrue(runCatching { b() }.exceptionOrNull() is IOException)
+                assertEquals("乙", peerNotes.getByUuid(uuid(1))!!.body)
+                dav.disconnected = false
+                a()
+                b()
+                a()
+                val agreed = notes.getAllForSync().associate { it.uuid to it.body }
+                assertEquals(listOf("乙", "甲").sorted(), agreed.values.sorted())
+                assertEquals(agreed, peerNotes.getAllForSync().associate { it.uuid to it.body })
+                val backup = peerNotes.getByUuid(uuid(1))!!
+                notes.deleteByUuid(uuid(1))
+                tombstones.upsert(NoteTombstone(uuid(1), 50, 3))
+                dav.dropMetadataReply = true
+                assertTrue(runCatching { a() }.exceptionOrNull() is IOException)
+                assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+                // B has not seen the deletion yet. The accepted tombstone must beat the old HTTP resource.
+                b()
+                assertNull(peerNotes.getByUuid(uuid(1)))
+                a()
+                assertFalse(tombstones.get(uuid(1))!!.pendingRemote)
+                assertNull(notes.getByUuid(uuid(1)))
+                peerNotes.insert(backup.copy(id = 0, modifiedTimestamp = 60, version = 4))
+                b()
+                a()
+                assertEquals(agreed, notes.getAllForSync().associate { it.uuid to it.body })
+                assertNull(tombstones.get(uuid(1)))
+                val last = dav.requests.size
+                assertFalse(b().changed)
+                assertFalse(a().changed)
+                assertEquals(listOf("PROPFIND", "REPORT", "PROPFIND", "REPORT"), dav.requests.drop(last))
+            }
+        } finally {
+            peerDb.close()
+        }
+    }
+
+    private fun seedFile(i: Int, name: String): File {
+        val note = local(i).copy(files = listOf(FileAttachment(name, name, "application/octet-stream")))
+        store.seed(path(i), V2NoteCodec.encode(note).decodeToString())
+        store.seed("memoX/v2/attachments/files/$name", "data-$i")
+        return app.getCurrentFilesDirectory().resolve(name)
+    }
+
+    @Test fun openingOneNoteFetchesOnlyItsMissingFilesAndKeepsOfflineEdits() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val first = seedFile(1, "first.bin")
+        val second = seedFile(2, "second.bin")
+        sync()
+        assertFalse(first.exists() || second.exists())
+        assertTrue(DeferredAttachments.pending(app, uuid(1)))
+        assertEquals(setOf(path(1), path(2)), store.gets.toSet())
+        assertTrue(DeferredAttachments.hasPending(app, notes.getAllForSync()))
+        val edited = notes.getByUuid(uuid(1))!!.copy(body = "kept", version = 2)
+        notes.insert(edited)
+        sync()
+        store.resetCounts()
+        store.offline = true
+        assertTrue(runCatching { DeferredAttachments.fetch(app, db, store, "server-a", uuid(1)) }.isFailure)
+        assertTrue(DeferredAttachments.pending(app, uuid(1)))
+        assertFalse(first.exists())
+        store.offline = false
+        assertFalse(DeferredAttachments.fetch(app, db, store, "server-b", uuid(1)))
+        assertTrue(store.gets.isEmpty())
+        assertTrue(DeferredAttachments.fetch(app, db, store, "server-a", uuid(1)))
+        assertEquals(listOf("memoX/v2/attachments/files/first.bin"), store.gets)
+        assertEquals("data-1", first.readText())
+        assertFalse(second.exists())
+        assertEquals("kept", notes.getByUuid(uuid(1))!!.body)
+        assertFalse(DeferredAttachments.pending(app, uuid(1)))
+        store.resetCounts()
+        SyncJournal.setLazyAttachments(app, false)
+        sync()
+        assertEquals(listOf("memoX/v2/attachments/files/second.bin"), store.gets)
+        assertEquals("data-2", second.readText())
+        assertFalse(DeferredAttachments.pending(app, uuid(2)))
+        assertFalse(DeferredAttachments.hasPending(app, notes.getAllForSync()))
+    }
+
+    @Test fun newTargetCannotRebindOrRemoveAnOutstandingDownload() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val file = seedFile(1, "same.bin")
+        sync()
+        val original = notes.getByUuid(uuid(1))!!
+        val other = MemoryStore().apply {
+            seed(path(1), remote(1, 3, "another account"))
+            seed("memoX/v2/attachments/files/same.bin", "not ours")
+        }
+        for (mode in SyncMode.entries) {
+            val failure = runCatching { V2Sync(app, db, other, "server-b").run(mode) }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertTrue(other.lists.isEmpty() && other.puts.isEmpty() && other.gets.isEmpty())
+            assertTrue(DeferredAttachments.belongsTo(app, original.uuid, "server-a"))
+            assertEquals(original, notes.getByUuid(original.uuid))
+        }
+        assertTrue(DeferredAttachments.fetch(app, db, store, "server-a", original.uuid))
+        assertEquals("data-1", file.readText())
+    }
+
+    @Test fun localConflictCopyInheritsDeferredFilesWhenRemoteDropsThem() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val file = seedFile(1, "local-only.bin")
+        sync()
+        val row = notes.getByUuid(uuid(1))!!
+        notes.insert(row.copy(body = "offline", version = 2))
+        store.seed(path(1), remote(1, 3, "cloud"))
+        sync()
+        val copy = notes.getAllForSync().single { it.uuid != row.uuid }
+        assertEquals("offline", copy.body)
+        assertEquals("cloud", notes.getByUuid(row.uuid)!!.body)
+        assertFalse(file.exists())
+        assertFalse(DeferredAttachments.pending(app, row.uuid))
+        assertTrue(DeferredAttachments.belongsTo(app, copy.uuid, "server-a"))
+        assertTrue(DeferredAttachments.fetch(app, db, store, "server-a", copy.uuid))
+        assertEquals("data-1", file.readText())
+    }
+
+    @Test fun replacingAnAttachmentDuringDownloadDoesNotInstallTheDiscardedFile() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val file = seedFile(1, "old.bin")
+        sync()
+        val note = notes.getByUuid(uuid(1))!!
+        val failure = runCatching {
+            DeferredAttachments.fetch(app, db, store, "server-a", uuid(1)) {
+                throw SyncConflict()
+            }
+        }
+        assertTrue(failure.exceptionOrNull() is SyncConflict)
+        assertFalse(file.exists())
+        assertTrue(DeferredAttachments.pending(app, uuid(1)))
+        notes.insert(note.copy(files = emptyList(), version = 2))
+        store.resetCounts()
+        assertTrue(DeferredAttachments.fetch(app, db, store, "server-a", uuid(1)))
+        assertTrue(store.gets.isEmpty())
+        assertFalse(DeferredAttachments.pending(app, uuid(1)))
+    }
+
+    @Test fun explicitDownloadAlwaysRestoresFilesAndFailedPublicationNeverQueuesDownloads() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val file = seedFile(1, "backup.bin")
+        store.failFinish = true
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertFalse(DeferredAttachments.pending(app, uuid(1)))
+        assertNull(notes.getByUuid(uuid(1)))
+        store.failFinish = false
+        sync()
+        assertFalse(file.exists())
+        sync(SyncMode.DOWNLOAD)
+        assertEquals("data-1", file.readText())
+        assertFalse(DeferredAttachments.pending(app, uuid(1)))
+    }
+
+    @Test fun lazyModeNeverDefersEncryptedBytesOrAcceptsMissingReferences() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val name = "cipher.bin"
+        val note = local(4).copy(
+            locked = true, protection = NoteProtection.ENCRYPTED, body = "",
+            files = listOf(FileAttachment(name, name, "application/octet-stream")),
+            payload = ProtectedPayload(keyId = uuid(4), wrappedLocal = "wrapped", bodyNonce = "nonce",
+                bodyCiphertext = "sealed", metadataMac = "mac", attachments = mapOf(name to EncryptedAttachment("nonce", 3))),
+        )
+        store.seed(path(4), V2NoteCodec.encode(note).decodeToString())
+        store.seed("memoX/v2/attachments/files/$name.enc", "xyz")
+        sync()
+        assertEquals("xyz", app.getCurrentFilesDirectory().resolve("$name.enc").readText())
+        assertFalse(DeferredAttachments.pending(app, uuid(4)))
+        seedFile(2, "gone.bin")
+        store.files.remove("memoX/v2/attachments/files/gone.bin")
+        assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+        assertNull(notes.getByUuid(uuid(2)))
+    }
+
+    private class MemoryStore : SyncStore {
+        val files = mutableMapOf<String, RemoteData>()
+        val lists = mutableListOf<String>()
+        val gets = mutableListOf<String>()
+        val puts = mutableListOf<String>()
+        val deletes = mutableListOf<String>()
+        var bytes = 0
+        var failFinish = false
+        var offline = false
+        var failDelete = false
+        var beforePut: (() -> Unit)? = null
+        var beforeFinish: (() -> Unit)? = null
+        var lastIfMatch: String? = null
+        private var revision = 0
+        fun seed(path: String, json: String, tag: String? = "\"${++revision}\"") {
+            files[path] = RemoteData(json.toByteArray(), tag)
+        }
+        fun resetCounts() {
+            lists.clear()
+            gets.clear()
+            puts.clear()
+            deletes.clear()
+            bytes = 0
+        }
+        override fun testConnection() = error("unexpected probe")
+        override fun list(path: String): List<RemoteFile> {
+            if (offline) throw IOException("Disconnected")
+            lists.add(path)
+            return files.filterKeys { it.substringBeforeLast('/') == path }.map { (key, data) ->
+                RemoteFile(key.substringAfterLast('/'), data.bytes.size.toLong(), data.etag)
+            }
+        }
+        override fun read(path: String): RemoteData? {
+            gets.add(path)
+            return files[path]?.also { bytes += it.bytes.size }
+        }
+        override fun write(path: String, bytes: ByteArray, ifMatch: String?, createOnly: Boolean): String {
+            beforePut?.invoke()
+            if ((createOnly && path in files) || (ifMatch != null && ifMatch != files[path]?.etag)) throw SyncConflict()
+            if (path !in files && !createOnly) throw IOException("Missing create precondition")
+            puts.add(path)
+            lastIfMatch = ifMatch
+            val tag = "\"${++revision}\""
+            files[path] = RemoteData(bytes, tag)
+            return tag
+        }
+        override fun delete(path: String, ifMatch: String?) {
+            if (failDelete) throw IOException("DELETE failed")
+            if (ifMatch != null && files[path]?.etag != ifMatch) throw SyncConflict()
+            deletes.add(path)
+            files.remove(path)
+        }
+        override fun finish() {
+            beforeFinish?.invoke()
+            if (failFinish) throw SyncConflict()
+        }
+    }
+}

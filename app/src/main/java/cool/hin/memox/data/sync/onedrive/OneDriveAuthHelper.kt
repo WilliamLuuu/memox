@@ -1,18 +1,21 @@
 package cool.hin.memox.data.sync.onedrive
 
 import android.content.Context
-import android.content.ContextWrapper
 import android.net.Uri
 import android.util.Base64
+import androidx.preference.PreferenceManager
+import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,6 +39,26 @@ object OneDriveAuthHelper {
     private const val GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
     private const val GRAPH_PHOTO_URL = "https://graph.microsoft.com/v1.0/me/photo/\$value"
     private const val AVATAR_FILE_NAME = "onedrive_avatar.jpg"
+    private const val SYNC_ACCOUNT = "onedrive_sync_account"
+    private val refreshLock = Any()
+
+    /** Cheap local target check for alarms and the sync center. Never expose a name or token. */
+    internal fun syncAccount(context: Context): String =
+        PreferenceManager.getDefaultSharedPreferences(context).getString(SYNC_ACCOUNT, "").orEmpty()
+
+    private fun saveAccount(context: Context, account: String) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit().putString(SYNC_ACCOUNT, account).apply()
+    }
+
+    /** Existing installations predate the Graph identity field. Give that sign-in a durable scope. */
+    @Synchronized
+    internal fun ensureSyncAccount(context: Context): String {
+        val prefs = MemoXPreferences.getInstance(context)
+        if (prefs.onedriveRefreshToken.getFreshValue().isBlank()) return ""
+        return syncAccount(context).ifEmpty {
+            UUID.randomUUID().toString().also { saveAccount(context, it) }
+        }
+    }
 
     private val httpClient: OkHttpClient =
         OkHttpClient.Builder()
@@ -91,62 +114,76 @@ object OneDriveAuthHelper {
         if (code == null) return@withContext "No authorization code in redirect"
 
         val prefs = MemoXPreferences.getInstance(context)
-        val expectedState = prefs.onedriveOauthState.value
+        val expectedState = prefs.onedriveOauthState.getFreshValue()
         if (state == null || state != expectedState) return@withContext "State mismatch (possible CSRF)"
 
-        val verifier = prefs.onedrivePkceVerifier.value
+        val verifier = prefs.onedrivePkceVerifier.getFreshValue()
         if (verifier.isEmpty()) return@withContext "Missing PKCE verifier"
 
         try {
             val tokenResponse = exchangeCodeForTokens(code, verifier)
-            storeTokenResponse(context, tokenResponse)
-            // Clean up PKCE state
-            prefs.onedrivePkceVerifier.save("")
-            prefs.onedriveOauthState.save("")
-            // Fetch and store the display account name + profile picture
-            fetchAndStoreAccountName(context)
+            val token = tokenResponse.text("access_token") ?: return@withContext "Missing access token"
+            if (tokenResponse.text("refresh_token") == null) return@withContext "Missing refresh token"
+            val profile = fetchProfile(token)
+            val identity = profile?.text("id")?.encodeUtf8()?.sha256()?.hex() ?: UUID.randomUUID().toString()
+            val mail = profile?.text("mail") ?: profile?.text("userPrincipalName")
+            val name = profile?.text("displayName")
+            val display = if (name != null && mail != null) "$name ($mail)" else mail ?: name ?: "Microsoft account"
+            synchronized(this@OneDriveAuthHelper) {
+                if (prefs.onedriveOauthState.getFreshValue() != state) return@withContext "Sign-in expired"
+                if (syncAccount(context) != identity) {
+                    // A different sign-in must not inherit another account's background uploads.
+                    SyncRouter.configure(context, MemoXPreferences.PROVIDER_ONEDRIVE, false, false)
+                    prefs.onedriveLastSyncTime.save(0L)
+                }
+                // Publish the new identity last. An in-flight refresh cannot put the old credentials back.
+                saveAccount(context, "")
+                prefs.onedriveRefreshToken.save("")
+                storeTokenResponse(context, tokenResponse)
+                prefs.onedriveAccount.save(display)
+                prefs.onedrivePkceVerifier.save("")
+                prefs.onedriveOauthState.save("")
+                saveAccount(context, identity)
+            }
             fetchAndStoreAvatar(context)
-            // Successful sign-in: enable sync + auto-sync so the user does not have to
-            // toggle them again after returning from the browser.
-            prefs.onedriveSyncEnabled.save(true)
-            prefs.onedriveAutoSync.save(true)
-            prefs.syncProvider.save(MemoXPreferences.PROVIDER_ONEDRIVE)
-            OneDriveSyncWorker.schedule(ContextWrapper(context))
+            // Signing in only connects the account. A delayed redirect must not switch providers.
             null
         } catch (e: Exception) {
             e.message ?: "Token exchange failed"
         }
     }
 
-    /**
-     * Returns a valid access token, refreshing it first if it is about to expire.
-     * Returns null if no refresh token is available or the refresh fails.
-     */
-    suspend fun getValidAccessToken(context: Context): String? = withContext(Dispatchers.IO) {
+    /** Called on IO. Serialize refreshes, but never hold the sign-in lock during a network call. */
+    internal fun accessToken(context: Context, account: String): String? = synchronized(refreshLock) {
         val prefs = MemoXPreferences.getInstance(context)
-        val refreshToken = prefs.onedriveRefreshToken.value
-        if (refreshToken.isEmpty()) return@withContext null
-
-        val now = System.currentTimeMillis()
-        val expiresAt = prefs.onedriveTokenExpiresAt.value
-        // Refresh if token is missing, expired, or will expire within 60s
-        val accessToken = prefs.onedriveAccessToken.value
-        if (accessToken.isNotEmpty() && now < expiresAt - 60_000) {
-            return@withContext accessToken
+        val refresh = synchronized(this) {
+            if (account.isEmpty() || syncAccount(context) != account) return null
+            val token = prefs.onedriveAccessToken.getFreshValue()
+            if (token.isNotEmpty() && System.currentTimeMillis() < prefs.onedriveTokenExpiresAt.getFreshValue() - 60_000) {
+                return token
+            }
+            prefs.onedriveRefreshToken.getFreshValue().ifEmpty { return null }
         }
-
         try {
-            val tokenResponse = refreshTokens(refreshToken)
-            storeTokenResponse(context, tokenResponse)
-            prefs.onedriveAccessToken.value
+            val response = refreshTokens(refresh)
+            synchronized(this) {
+                if (syncAccount(context) != account || prefs.onedriveRefreshToken.getFreshValue() != refresh) return null
+                val token = response.text("access_token") ?: return null
+                storeTokenResponse(context, response)
+                token
+            }
         } catch (_: Exception) {
             null
         }
     }
 
     /** Clears all stored OneDrive credentials. */
+    @Synchronized
     fun signOut(context: Context) {
         val prefs = MemoXPreferences.getInstance(context)
+        saveAccount(context, "")
+        SyncRouter.configure(context, MemoXPreferences.PROVIDER_ONEDRIVE, enabled = false, autoSync = false)
+        prefs.onedriveLastSyncTime.save(0L)
         prefs.onedriveAccessToken.save("")
         prefs.onedriveRefreshToken.save("")
         prefs.onedriveTokenExpiresAt.save(0L)
@@ -168,7 +205,7 @@ object OneDriveAuthHelper {
         return postTokenRequest(body)
     }
 
-    private suspend fun refreshTokens(refreshToken: String): JSONObject {
+    private fun refreshTokens(refreshToken: String): JSONObject {
         val body = buildString {
             append("client_id=").append(CLIENT_ID)
             append("&grant_type=refresh_token")
@@ -215,34 +252,15 @@ object OneDriveAuthHelper {
         }
     }
 
-    private suspend fun fetchAndStoreAccountName(context: Context) {
-        val token = MemoXPreferences.getInstance(context).onedriveAccessToken.value
-        if (token.isEmpty()) return
-        try {
-            val request =
-                Request.Builder()
-                    .url(GRAPH_ME_URL)
-                    .header("Authorization", "Bearer $token")
-                    .build()
+    private fun fetchProfile(token: String): JSONObject? {
+        val request = Request.Builder().url(GRAPH_ME_URL).header("Authorization", "Bearer $token").build()
+        return try {
             httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val json = JSONObject(response.body?.string() ?: "{}")
-                    val mail = json.optString("mail").ifEmpty { json.optString("userPrincipalName") }
-                    val name = json.optString("displayName")
-                    val account = if (name.isNotEmpty() && mail.isNotEmpty()) {
-                        "$name ($mail)"
-                    } else if (mail.isNotEmpty()) {
-                        mail
-                    } else if (name.isNotEmpty()) {
-                        name
-                    } else {
-                        "Microsoft account"
-                    }
-                    MemoXPreferences.getInstance(context).onedriveAccount.save(account)
-                }
+                if (response.isSuccessful) JSONObject(response.body?.string() ?: "{}") else null
             }
         } catch (_: Exception) {
-            // Non-fatal: account name is only used for display
+            // The profile is optional. A fresh private scope still isolates this sign-in.
+            null
         }
     }
 
