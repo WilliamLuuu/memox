@@ -5,6 +5,9 @@ import android.content.ContextWrapper
 import androidx.room.withTransaction
 import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.model.BaseNote
+import java.io.IOException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -39,15 +42,42 @@ internal object DeferredAttachments {
         return notes.any { pending.contains(it.uuid) && it.missingFiles(context).isNotEmpty() }
     }
 
-    fun update(context: Context, target: String, entries: Map<String, Set<String>>) {
-        if (entries.isEmpty()) return
-        val editor = state(context).edit()
+    /** A crash on either side of the Room commit must leave all live references fetchable.
+     * Surplus paths are harmless: fetch intersects the intent with the current note. */
+    suspend fun commitWithNotes(
+        context: Context,
+        target: String,
+        entries: Map<String, Set<String>>,
+        applyNotes: suspend () -> Unit,
+    ) {
+        if (entries.isEmpty()) return applyNotes()
+        val prefs = state(context)
         val scope = fingerprint(target)
-        for ((uuid, paths) in entries) {
-            if (paths.isEmpty()) editor.remove(uuid)
-            else editor.putStringSet(uuid, paths + scope)
+        val previous = entries.keys.associateWith { prefs.getStringSet(it, null).orEmpty() }
+        val next = entries.mapValues { (_, paths) -> if (paths.isEmpty()) paths else paths + scope }
+        val prepared = next.mapValues { (uuid, record) ->
+            val old = previous.getValue(uuid)
+            if (record.isEmpty()) old else if (scope in old) record + old else record
         }
-        editor.apply()
+        fun persist(records: Map<String, Set<String>>) {
+            val editor = prefs.edit()
+            for ((uuid, record) in records) {
+                if (record.isEmpty()) editor.remove(uuid) else editor.putStringSet(uuid, record)
+            }
+            if (!editor.commit()) throw IOException("Cannot save attachment download intents")
+        }
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) {
+            var committed = false
+            try {
+                if (prepared != previous) persist(prepared)
+                applyNotes()
+                committed = true
+            } finally {
+                val keep = if (committed) next else previous
+                if (keep != prepared) persist(keep)
+            }
+        }
     }
 
     /** Called under the same writer lock as sync. Never fetch a file added by a later local edit. */

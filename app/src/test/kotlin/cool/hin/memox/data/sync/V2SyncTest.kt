@@ -252,6 +252,53 @@ class V2SyncTest {
         assertEquals(2, notes.count())
     }
 
+    @Test fun publishedConflictIsReusedWhenLabelPublicationFails() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "offline", version = 2))
+        store.seed(path(1), remote(1, 3, "cloud"))
+        db.getLabelDao().insert(Label("new", 1))
+        store.failPath = labels
+        assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+        val published = store.files.keys.single { it.startsWith("$folder/") && it != path(1) }
+        assertEquals(1, notes.count())
+        store.failPath = null
+        store.resetCounts()
+        sync()
+        assertEquals(listOf("cloud", "offline"), notes.getAllForSync().map { it.body }.sorted())
+        assertEquals(setOf(path(1), published), store.files.keys.filter { it.startsWith("$folder/") }.toSet())
+        assertEquals(listOf(labels), store.puts)
+    }
+
+    @Test fun remoteLoserIsReusedWhenOriginalPublicationFails() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "offline", version = 4))
+        store.seed(path(1), remote(1, 3, "cloud"))
+        store.failPath = path(1)
+        assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+        store.failPath = null
+        store.resetCounts()
+        sync()
+        assertEquals(listOf(path(1)), store.puts)
+        assertEquals("offline", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(listOf("cloud", "offline"), notes.getAllForSync().map { it.body }.sorted())
+    }
+
+    @Test fun concurrentUnhideDoesNotTurnRemoteUnhideBackIntoHide() = runBlocking {
+        val prefs = MemoXPreferences.getInstance(app)
+        store.seed(labels, """{"labels":["A","B"],"hiddenLabels":["A","B"]}""")
+        sync()
+        store.seed(labels, """{"labels":["A","B"],"hiddenLabels":["B"]}""")
+        store.beforeFinish = { prefs.labelsHidden.save(setOf("A")) }
+        sync()
+        assertEquals(setOf("A"), prefs.labelsHidden.value)
+        store.beforeFinish = null
+        sync()
+        assertTrue(prefs.labelsHidden.value.isEmpty())
+        assertEquals(0, JSONObject(store.files.getValue(labels).bytes.decodeToString()).getJSONArray("hiddenLabels").length())
+    }
+
     @Test fun failedConditionalWriteKeepsBothVersionsAndReportsConflict() = runBlocking {
         val id = notes.insert(local(1))
         sync()
@@ -269,6 +316,24 @@ class V2SyncTest {
         store.resetCounts()
         sync()
         assertTrue(store.gets.isEmpty() && store.puts.isEmpty())
+    }
+
+    @Test fun retryAfterBothPreconditionFailureAndPartialPublicationPreservesWinningEdit() = runBlocking {
+        val id = notes.insert(local(1))
+        sync()
+        notes.insert(local(1).copy(id = id, body = "offline", version = 2))
+        store.beforePut = { store.seed(path(1), remote(1, 3, "winner")) }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        store.beforePut = null
+        db.getLabelDao().insert(Label("new", 1))
+        store.failPath = labels
+        assertTrue(runCatching { sync() }.exceptionOrNull() is IOException)
+        store.failPath = null
+        store.resetCounts()
+        sync()
+        assertEquals(listOf(labels), store.puts)
+        assertEquals("winner", notes.getByUuid(uuid(1))!!.body)
+        assertEquals(listOf("offline", "winner"), notes.getAllForSync().map { it.body }.sorted())
     }
 
     @Test fun conditionalCreateRaceKeepsLocalWinnerAndJustOneConflictOnRetry() = runBlocking {
@@ -306,7 +371,9 @@ class V2SyncTest {
         sync()
         val file = "memoX/v2/attachments/files/secure.bin"
         assertFalse(store.files.containsKey(file))
-        assertArrayEquals(byteArrayOf(9, 7, 6), store.files.getValue("$file.enc").bytes)
+        val sealedPath = store.files.keys.single { it.startsWith("memoX/v2/attachments/files/") }
+        assertTrue(sealedPath.endsWith(".enc"))
+        assertArrayEquals(byteArrayOf(9, 7, 6), store.files.getValue(sealedPath).bytes)
         assertFalse(store.files.getValue(path(1)).bytes.decodeToString().contains("secret"))
         notes.deleteByUuid(uuid(1))
         tombstones.upsert(NoteTombstone(uuid(1), 30, 1, protectedContent = true))
@@ -319,7 +386,7 @@ class V2SyncTest {
             SecuritySession.onAuthenticated()
             sync()
             assertFalse(store.files.containsKey(path(1)))
-            assertFalse(store.files.containsKey("$file.enc"))
+            assertFalse(store.files.containsKey(sealedPath))
             assertFalse(tombstones.get(uuid(1))!!.pendingRemote)
         } finally {
             SecuritySession.lock()
@@ -517,6 +584,84 @@ class V2SyncTest {
         return app.getCurrentFilesDirectory().resolve(name)
     }
 
+    @Test fun racingEditCanRecoverOnlyOnlineAttachmentAfterRemoteDeletion() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val file = seedFile(1, "only-online.bin")
+        sync()
+        val edited = notes.getByUuid(uuid(1))!!.copy(body = "new", modifiedTimestamp = 60, version = 3)
+        assertFalse(file.exists())
+        store.seed(meta, """{"schema":2,"tombstones":[{"uuid":"${uuid(1)}","deletedAt":40,"version":1}]}""")
+        store.beforeFinish = { runBlocking { notes.insert(edited) } }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        store.beforeFinish = null
+        sync()
+        assertEquals("new", notes.getByUuid(uuid(1))!!.body)
+        assertEquals("data-1", store.files.getValue("memoX/v2/attachments/files/only-online.bin").bytes.decodeToString())
+        assertEquals("data-1", file.readText())
+        assertFalse(DeferredAttachments.pending(app, uuid(1)))
+    }
+
+    @Test fun preparedQueueKeepsBothRevisionsUntilRoomCommits() = runBlocking {
+        val a = "memoX/v2/attachments/files/a"
+        val b = "memoX/v2/attachments/files/b"
+        val key = uuid(1)
+        DeferredAttachments.commitWithNotes(app, "target", mapOf(key to setOf(fingerprint(a)))) {
+            notes.insert(local(1))
+        }
+        DeferredAttachments.commitWithNotes(app, "target", mapOf(key to setOf(fingerprint(b)))) {
+            assertTrue(DeferredAttachments.isQueued(app, key, a))
+            assertTrue(DeferredAttachments.isQueued(app, key, b))
+        }
+        assertFalse(DeferredAttachments.isQueued(app, key, a))
+        assertTrue(DeferredAttachments.isQueued(app, key, b))
+    }
+
+    @Test fun failedLocalCommitKeepsPriorDownloadIntentAndDiscardsUncommittedIntents() = runBlocking {
+        SyncJournal.setLazyAttachments(app, true)
+        val first = seedFile(1, "keep.bin")
+        sync()
+        store.seed(path(1), remote(1, 2, "no file"))
+        seedFile(2, "new.bin")
+        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_insert BEFORE INSERT ON BaseNote
+            WHEN NEW.uuid = '${uuid(2)}' BEGIN SELECT RAISE(ABORT, 'rejected'); END""")
+        assertTrue(runCatching { sync() }.isFailure)
+        assertNull(notes.getByUuid(uuid(2)))
+        assertFalse(DeferredAttachments.pending(app, uuid(2)))
+        assertTrue(DeferredAttachments.fetch(app, db, store, "server-a", uuid(1)))
+        assertEquals("data-1", first.readText())
+    }
+
+    @Test fun rejectedEncryptedRevisionCannotReplacePublishedCiphertext() = runBlocking {
+        val name = "race.bin"
+        val file = app.getCurrentFilesDirectory().resolve("$name.enc")
+        fun sealed(nonce: String, version: Long): BaseNote {
+            val data = JSONObject(remote(1, version, ""))
+                .put("locked", true).put("protection", "ENCRYPTED")
+                .put("files", """[{"localName":"$name","mimeType":"application/octet-stream"}]""")
+                .put("payload", JSONObject("""{"v":1,"alg":"AES-256-GCM","keyId":"key","localKey":"wrapped",
+                    "bodyNonce":"nonce","bodyCt":"sealed","metaMac":"mac","attachments":{"$name":{"nonce":"$nonce","size":3}}}"""))
+            return V2NoteCodec.decode(data.toString().toByteArray(), uuid(1))
+        }
+        val id = notes.insert(sealed("old", 1))
+        file.writeText("old")
+        sync()
+        notes.insert(sealed("ours", 2).copy(id = id))
+        file.writeText("our")
+        val winner = sealed("theirs", 3)
+        store.beforeAttachmentList = {
+            file.writeText("new")
+            store.beforeAttachmentList = null
+            SyncAttachments(app, store).use { it.upload(winner, sealed("old", 1)) }
+            store.seed(path(1), V2NoteCodec.encode(winner).decodeToString())
+            file.writeText("our")
+        }
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertEquals("our", file.readText())
+        sync(SyncMode.DOWNLOAD)
+        assertEquals("new", file.readText())
+        assertEquals("theirs", notes.getByUuid(uuid(1))!!.payload!!.attachments.getValue(name).nonce)
+    }
+
     @Test fun openingOneNoteFetchesOnlyItsMissingFilesAndKeepsOfflineEdits() = runBlocking {
         SyncJournal.setLazyAttachments(app, true)
         val first = seedFile(1, "first.bin")
@@ -634,7 +779,7 @@ class V2SyncTest {
             payload = ProtectedPayload(keyId = uuid(4), wrappedLocal = "wrapped", bodyNonce = "nonce",
                 bodyCiphertext = "sealed", metadataMac = "mac", attachments = mapOf(name to EncryptedAttachment("nonce", 3))),
         )
-        store.seed(path(4), V2NoteCodec.encode(note).decodeToString())
+        store.seed(path(4), V2NoteCodec.encode(note, versionedFiles = false).decodeToString())
         store.seed("memoX/v2/attachments/files/$name.enc", "xyz")
         sync()
         assertEquals("xyz", app.getCurrentFilesDirectory().resolve("$name.enc").readText())
@@ -655,6 +800,8 @@ class V2SyncTest {
         var failFinish = false
         var offline = false
         var failDelete = false
+        var beforeAttachmentList: (() -> Unit)? = null
+        var failPath: String? = null
         var beforePut: (() -> Unit)? = null
         var beforeFinish: (() -> Unit)? = null
         var lastIfMatch: String? = null
@@ -673,6 +820,7 @@ class V2SyncTest {
         override fun list(path: String): List<RemoteFile> {
             if (offline) throw IOException("Disconnected")
             lists.add(path)
+            if (path.startsWith("memoX/v2/attachments/")) beforeAttachmentList?.invoke()
             return files.filterKeys { it.substringBeforeLast('/') == path }.map { (key, data) ->
                 RemoteFile(key.substringAfterLast('/'), data.bytes.size.toLong(), data.etag)
             }
@@ -683,6 +831,7 @@ class V2SyncTest {
         }
         override fun write(path: String, bytes: ByteArray, ifMatch: String?, createOnly: Boolean): String {
             beforePut?.invoke()
+            if (path == failPath) throw IOException("Interrupted publication")
             if ((createOnly && path in files) || (ifMatch != null && ifMatch != files[path]?.etag)) throw SyncConflict()
             if (path !in files && !createOnly) throw IOException("Missing create precondition")
             puts.add(path)

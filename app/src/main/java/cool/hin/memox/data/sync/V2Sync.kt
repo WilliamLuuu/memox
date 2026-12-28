@@ -5,7 +5,6 @@ import androidx.room.withTransaction
 import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.NoteTombstone
-import cool.hin.memox.data.model.newNoteUuid
 import cool.hin.memox.data.model.stableNoteUuid
 import cool.hin.memox.data.security.NoteCrypto
 import cool.hin.memox.data.security.SecuritySession
@@ -20,9 +19,12 @@ internal fun isNoteUuid(value: String) = '-' in value && uuidPattern.matches(val
 private val BaseNote.clock get() = "$version:$modifiedTimestamp"
 
 // Bulk label, folder and color edits do not always bump a note's logical clock.
-private fun BaseNote.stamp(bytes: ByteArray = V2NoteCodec.encode(this)): String {
+private fun BaseNote.stamp(bytes: ByteArray? = null): String {
     val bare = images.isEmpty() && files.isEmpty() && audios.isEmpty() && !protection.isEncrypted
-    return "$clock:$bare:${fingerprint(bytes)}"
+    // The storage layout is transport metadata. Keep the same edit baseline across upgrades.
+    val canonical = if (bytes != null && payload?.attachments.isNullOrEmpty()) bytes
+        else V2NoteCodec.encode(this, versionedFiles = false)
+    return "$clock:$bare:${fingerprint(canonical)}"
 }
 private val BaseNote.filename get() = "$uuid.json"
 
@@ -45,6 +47,7 @@ internal class V2Sync(
     private val conflicts = mutableListOf<BaseNote>()
     private val remoteCopies = mutableListOf<BaseNote>()
     private val stagedCopies = mutableMapOf<String, BaseNote>()
+    private val legacySealed = mutableSetOf<String>()
 
     private suspend fun checkpoint() {
         currentCoroutineContext().ensureActive()
@@ -74,7 +77,7 @@ internal class V2Sync(
         val meta = SyncDocument("sync_meta.json", store, cache, root, before.deletions(), emptyMap(),
             ::decodeDeletions, ::encodeDeletions)
         val labelDao = db.getLabelDao()
-        val localLabels = SyncLabels(labelDao.getArrayOfAll().toSet(), MemoXPreferences.getInstance(context).labelsHidden.value)
+        val localLabels = SyncLabels(labelDao.getArrayOfAll().toSet(), MemoXPreferences.getInstance(context).labelsHidden.getFreshValue())
         val labelFile = SyncDocument("labels.json", store, cache, root, localLabels, SyncLabels(emptySet(), emptySet()),
             SyncLabels.Companion::decode, SyncLabels::encode)
         val labels = LabelMerge(context, target, labelDao, mode, labelFile, localLabels)
@@ -128,7 +131,7 @@ internal class V2Sync(
         }
 
         val lazy = mode == SyncMode.BOTH && SyncJournal.lazyAttachments(context)
-        val filesChanged = SyncAttachments(context, store).use { attachments ->
+        val filesChanged = SyncAttachments(context, store, legacySealed).use { attachments ->
             for (uuid in queued) {
                 val here = local[uuid]
                 if (here == null || (uuid in changes && changes[uuid] == null)) {
@@ -174,7 +177,8 @@ internal class V2Sync(
                     preserveConflict(note, path)
                     throw e
                 }
-                cache.record(note.filename, tag, bytes.size.toLong(), note.stamp(bytes))
+                val stamp = note.stamp(bytes)
+                cache.record(note.filename, tag, bytes.size.toLong(), if (note.protection.isEncrypted) "$stamp:sealed" else stamp)
                 remote[note.uuid] = note
             }
             checkpoint()
@@ -199,7 +203,7 @@ internal class V2Sync(
                     attachments.retire(note)
                     remote.remove(note.uuid)
                 }
-                attachments.removeRetired(remote.values)
+                attachments.removeRetired(remote.values, local.values)
                 checkUnlocked()
             }
             checkpoint()
@@ -207,7 +211,6 @@ internal class V2Sync(
             checkpoint()
             if (protectedDeletes.isNotEmpty() && !SecuritySession.appUnlocked) throw SyncConflict()
             applyLocalChanges(local, before, merged, deferred, mode, attachments, labels)
-            DeferredAttachments.update(context, target, attachments.pending)
             attachments.transferred
         }
         cache.save()
@@ -220,16 +223,21 @@ internal class V2Sync(
 
     private suspend fun readNotes(local: Map<String, BaseNote>, mode: SyncMode, deletions: Set<String>) {
         val listing = store.list(NOTES)
+        val disputed = mutableSetOf<String>()
+        val rejected = mutableMapOf<String, BaseNote>()
         for (file in listing) {
             if (!file.name.endsWith(".json")) continue
             val uuid = file.name.removeSuffix(".json")
             if (!isNoteUuid(uuid)) continue
             val here = local[uuid]
-            val old = cache.previousStamp(file.name)
+            val previous = cache.previousStamp(file.name)
+            val old = previous?.removeSuffix(":sealed")
             val sameRemote = cache.unchanged(file)
             tags[uuid] = file.etag
             if (mode != SyncMode.DOWNLOAD && here != null && sameRemote && old != null) {
-                if (old.startsWith("${here.clock}:") && cache.matches(file, here.stamp())) {
+                if (old.startsWith("${here.clock}:") && old == here.stamp()) {
+                    cache.retain(file.name)
+                    if (here.protection.isEncrypted && previous == old) legacySealed.add(uuid)
                     remote[uuid] = here
                     continue
                 }
@@ -243,7 +251,7 @@ internal class V2Sync(
             }
             checkpoint()
             val data = store.readListed(NOTES, file)
-            val note = V2NoteCodec.decode(data.bytes, uuid)
+            val note = V2NoteCodec.decode(data.bytes, uuid, legacySealed)
             val tag = data.etag ?: file.etag
             remote[uuid] = note
             tags[uuid] = tag
@@ -254,20 +262,19 @@ internal class V2Sync(
                     when {
                         old == stamp && here.clock == note.clock -> localEdits.add(uuid)
                         old == current && here.clock == note.clock -> remoteEdits.add(uuid)
-                        mode == SyncMode.BOTH && !note.protection.isEncrypted && !here.protection.isEncrypted &&
-                            reuseConflictCopy(note, here, local, listing, deletions) -> Unit
                         (old != null && old != stamp && old != current) || (old == null && here.clock == note.clock) -> {
-                            // Keep the higher version under the original UUID. A tie without a
-                            // common baseline cannot be resolved from timestamps alone.
                             if (mode == SyncMode.UPLOAD || here.protection.isEncrypted || note.protection.isEncrypted) {
                                 throw ConcurrentNoteEdits()
                             }
-                            if (SyncOrdering.isLocalNewer(here.version, here.modifiedTimestamp, note.version, note.modifiedTimestamp)) {
-                                remoteCopies.add(note.conflictCopy())
-                            } else {
-                                conflicts.add(here.conflictCopy())
-                                remoteEdits.add(uuid)
-                            }
+                            disputed.add(uuid)
+                        }
+                    }
+                    if (mode == SyncMode.BOTH && !note.protection.isEncrypted && !here.protection.isEncrypted &&
+                        uuid !in localEdits && uuid !in remoteEdits) {
+                        val expected = note.rejectedCopy()
+                        val saved = local[expected.uuid]
+                        if (saved != null && saved.uuid !in deletions && saved.stamp() == expected.stamp()) {
+                            rejected[uuid] = saved
                         }
                     }
                 }
@@ -275,38 +282,63 @@ internal class V2Sync(
             // An upload-only pass must not accept an unseen remote edit as a common baseline.
             if (mode == SyncMode.UPLOAD && (here == null || here.clock != note.clock || uuid in remoteEdits)) {
                 cache.retain(file.name)
-            } else cache.record(file.name, tag, file.size, stamp)
+            } else {
+                val sealed = note.protection.isEncrypted && uuid !in legacySealed
+                cache.record(file.name, tag, file.size, if (sealed) "$stamp:sealed" else stamp)
+            }
+        }
+        // A server may already contain the losing revision even though the preceding sync
+        // failed before the local transaction. Resolve only after reading the entire listing.
+        for ((uuid, saved) in rejected) {
+            if (reuseConflictCopy(remote.getValue(uuid), local.getValue(uuid), saved)) {
+                disputed.remove(uuid)
+                disputed.remove(saved.uuid)
+            }
+        }
+        for (uuid in disputed) {
+            val here = local.getValue(uuid)
+            val other = remote.getValue(uuid)
+            val localWins = SyncOrdering.isLocalNewer(here.version, here.modifiedTimestamp, other.version, other.modifiedTimestamp)
+            val loser = if (localWins) other else here
+            val winner = if (localWins) here else other
+            if (!localWins) remoteEdits.add(uuid)
+            val identity = "v2-merge:${loser.stamp()}:${winner.stamp()}"
+            var slot = 0L
+            while (true) {
+                val key = stableNoteUuid(identity, slot++)
+                if (key in deletions) continue
+                val copy = loser.conflictCopy(key)
+                val existing = remote[key] ?: local[key]
+                if (existing != null) {
+                    if (existing.stamp() == copy.stamp()) break
+                    continue // An edited copy owns its UUID.
+                }
+                if (localWins) remoteCopies.add(copy) else conflicts.add(copy)
+                break
+            }
         }
     }
 
-    private fun BaseNote.conflictCopy(copyUuid: String = newNoteUuid()) = copy(
+    private fun BaseNote.conflictCopy(copyUuid: String) = copy(
         id = 0, uuid = copyUuid, title = if (title.isBlank()) "Conflict" else "$title (conflict)",
     )
 
-    // A 412 immediately saves the other writer's revision locally. On retry that copy is the
-    // second slot for the merge, provided nobody edited, published or deleted it in the meantime.
+    // A 412 saves the other writer's revision locally. Its UUID can hold the losing revision
+    // on retry, including when a previous attempt already published that exact copy.
     private fun BaseNote.rejectedCopy() = conflictCopy(stableNoteUuid("v2-conflict:${stamp()}", 0L))
 
-    private fun reuseConflictCopy(
-        other: BaseNote,
-        here: BaseNote,
-        local: Map<String, BaseNote>,
-        listing: List<RemoteFile>,
-        deletions: Set<String>,
-    ): Boolean {
-        val expected = other.rejectedCopy()
-        val saved = local[expected.uuid] ?: return false
-        if (saved.uuid in deletions || saved.stamp() != expected.stamp() || listing.any { it.name == saved.filename }) {
-            return false
-        }
-        if (SyncOrdering.isLocalNewer(here.version, here.modifiedTimestamp, other.version, other.modifiedTimestamp)) {
-            stagedCopies[saved.uuid] = saved
-        } else {
-            val losing = here.conflictCopy(saved.uuid).copy(id = saved.id)
+    private fun reuseConflictCopy(other: BaseNote, here: BaseNote, saved: BaseNote): Boolean {
+        val localWins = SyncOrdering.isLocalNewer(here.version, here.modifiedTimestamp, other.version, other.modifiedTimestamp)
+        val losing = if (localWins) saved else here.conflictCopy(saved.uuid).copy(id = saved.id)
+        val published = remote[saved.uuid]
+        if (published == null) {
             stagedCopies[saved.uuid] = losing
-            changes[saved.uuid] = losing
-            remoteEdits.add(here.uuid)
+            if (!localWins) changes[saved.uuid] = losing
+        } else {
+            if (published.stamp() != losing.stamp()) return false
+            if (!localWins) remoteEdits.add(saved.uuid)
         }
+        if (!localWins) remoteEdits.add(here.uuid)
         return true
     }
 
@@ -338,8 +370,33 @@ internal class V2Sync(
         attachments: SyncAttachments,
         labels: LabelMerge,
     ) {
+        DeferredAttachments.commitWithNotes(context, target, attachments.pending) {
+            commitRows(local, before, merged, deferred, mode, attachments, labels)
+            attachments.commit()
+        }
+        val removed = mutableListOf<BaseNote>()
+        for ((uuid, note) in changes) {
+            val old = local[uuid] ?: continue
+            if (old.protection.isEncrypted) NoteCrypto.clearSession(context, uuid)
+            if (note == null || old.protection.isEncrypted != note.protection.isEncrypted) removed.add(old)
+        }
+        if (removed.isNotEmpty()) attachments.removeLocalCopies(removed, notes.getAllForSync())
+    }
+
+    private suspend fun commitRows(
+        local: Map<String, BaseNote>,
+        before: Map<String, NoteTombstone>,
+        merged: Map<String, Deletion>,
+        deferred: Set<String>,
+        mode: SyncMode,
+        attachments: SyncAttachments,
+        labels: LabelMerge,
+    ) {
         db.withTransaction {
             // Never replace a note edited or deleted while the network was busy.
+            for (copy in conflicts + remoteCopies) {
+                if (notes.getByUuid(copy.uuid) != null || tombstones.get(copy.uuid) != null) throw SyncConflict()
+            }
             for (uuid in changes.keys) {
                 val current = notes.getByUuid(uuid)
                 val initial = local[uuid]
@@ -374,13 +431,5 @@ internal class V2Sync(
             }
             labels.apply()
         }
-        attachments.commit()
-        val removed = mutableListOf<BaseNote>()
-        for ((uuid, note) in changes) {
-            val old = local[uuid] ?: continue
-            if (old.protection.isEncrypted) NoteCrypto.clearSession(context, uuid)
-            if (note == null || old.protection.isEncrypted != note.protection.isEncrypted) removed.add(old)
-        }
-        if (removed.isNotEmpty()) attachments.removeLocalCopies(removed, notes.getAllForSync())
     }
 }

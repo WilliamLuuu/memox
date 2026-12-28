@@ -136,7 +136,8 @@ internal class LabelMerge(
                 val start = (dao.getMaxOrder() ?: -1) + 1
                 dao.insert((merged.labels - local.labels).mapIndexed { i, value -> Label(value, start + i) })
             }
-            if (merged.hidden != local.hidden && preferences.labelsHidden.value == local.hidden) {
+            if (merged.hidden != local.hidden) {
+                if (preferences.labelsHidden.getFreshValue() != local.hidden) return
                 preferences.labelsHidden.save(merged.hidden)
             }
         }

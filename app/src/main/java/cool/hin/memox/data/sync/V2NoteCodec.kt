@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal object V2NoteCodec {
-    fun encode(note: BaseNote): ByteArray {
+    fun encode(note: BaseNote, versionedFiles: Boolean = true): ByteArray {
         require(note.protection.isEncrypted == (note.payload != null)) { "Invalid local protection envelope" }
         require(!note.protection.isEncrypted || note.locked && note.body.isEmpty() && note.items.isEmpty()) {
             "Cannot sync unsealed content"
@@ -22,7 +22,10 @@ internal object V2NoteCodec {
         json.put("version", note.version)
         json.put("contentFormat", note.contentFormat.name)
         json.put("protection", note.protection.name)
-        note.payload?.let { json.put("payload", JSONObject(it.toJson())) }
+        note.payload?.let {
+            json.put("payload", JSONObject(it.toJson()))
+            if (versionedFiles && it.attachments.isNotEmpty()) json.put("sealedFiles", 1)
+        }
         json.put("type", note.type.name)
         json.put("folder", note.folder.name)
         json.put("color", note.color)
@@ -44,7 +47,7 @@ internal object V2NoteCodec {
         return json.toString().toByteArray()
     }
 
-    fun decode(bytes: ByteArray, uuid: String): BaseNote {
+    fun decode(bytes: ByteArray, uuid: String, legacySealed: MutableSet<String>? = null): BaseNote {
         val json = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
         require(json.optInt("schema", 2) == 2 && json.optString("uuid", uuid) == uuid) {
             "Invalid note schema or identity"
@@ -57,6 +60,10 @@ internal object V2NoteCodec {
                 ?: if (locked) NoteProtection.LEGACY_LOCK else NoteProtection.NONE
         val payload = json.optJSONObject("payload")?.let { ProtectedPayload.fromJson(it.toString()) }
         require(protection.isEncrypted == (payload != null)) { "Invalid note protection envelope" }
+        if (payload != null && payload.attachments.isNotEmpty()) {
+            if (!json.has("sealedFiles")) legacySealed?.add(uuid)
+            else require(json.getInt("sealedFiles") == 1) { "Unknown encrypted attachment layout" }
+        }
         val body = json.optString("body", "")
         require(body.length <= MAX_BODY_CHAR_LENGTH) { "Remote note exceeds the editor limit" }
         require(!protection.isEncrypted || locked && body.isEmpty()) { "Invalid encrypted note" }

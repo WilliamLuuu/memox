@@ -2,6 +2,7 @@ package cool.hin.memox.data.sync
 
 import android.content.ContextWrapper
 import cool.hin.memox.data.model.BaseNote
+import cool.hin.memox.data.model.stableNoteUuid
 import cool.hin.memox.data.sync.github.GitHubClient
 import cool.hin.memox.utils.SUBFOLDER_AUDIOS
 import cool.hin.memox.utils.SUBFOLDER_FILES
@@ -15,24 +16,39 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 
-private data class AttachmentPath(val folder: String, val name: String, val encrypted: Boolean) {
+private data class AttachmentPath(
+    val folder: String,
+    val name: String,
+    val encrypted: Boolean,
+    val revision: String? = null,
+) {
     init {
         require(name.isNotBlank() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it.isISOControl() }) {
             "Invalid attachment name"
         }
     }
     val directory get() = "$V2_ROOT/attachments/${folder.lowercase()}"
-    val filename get() = if (encrypted) "$name.enc" else name
+    val localName get() = if (encrypted) "$name.enc" else name
+    val filename get() = if (revision == null) localName else "$revision.enc"
     val path get() = "$directory/$filename"
 }
 
-private fun BaseNote.attachments(): List<AttachmentPath> {
+private fun BaseNote.attachments(versioned: Boolean = false): List<AttachmentPath> {
     if (images.isEmpty() && files.isEmpty() && audios.isEmpty()) return emptyList()
     val sealed = protection.isEncrypted
+    fun ref(folder: String, name: String): AttachmentPath {
+        // Resealing changes the nonce. The note's conditional write switches readers to this
+        // immutable object without touching the previous writer's ciphertext.
+        val revision = if (sealed && versioned) {
+            val nonce = payload?.attachments?.get(name)?.nonce ?: throw IOException("Missing encrypted attachment metadata")
+            stableNoteUuid("v2-sealed\u0000$uuid\u0000$name\u0000$nonce", 0)
+        } else null
+        return AttachmentPath(folder, name, sealed, revision)
+    }
     return buildList {
-        images.forEach { add(AttachmentPath(SUBFOLDER_IMAGES, it.localName, sealed)) }
-        files.forEach { add(AttachmentPath(SUBFOLDER_FILES, it.localName, sealed)) }
-        audios.forEach { add(AttachmentPath(SUBFOLDER_AUDIOS, it.name, sealed)) }
+        images.forEach { add(ref(SUBFOLDER_IMAGES, it.localName)) }
+        files.forEach { add(ref(SUBFOLDER_FILES, it.localName)) }
+        audios.forEach { add(ref(SUBFOLDER_AUDIOS, it.name)) }
     }
 }
 
@@ -45,18 +61,22 @@ private fun AttachmentPath.destination(context: ContextWrapper): File {
         SUBFOLDER_FILES -> context.getCurrentFilesDirectory()
         else -> context.getCurrentAudioDirectory()
     }
-    return File(dir, filename)
+    return File(dir, localName)
 }
 
 private fun AttachmentPath.alternate(context: ContextWrapper): File? {
     val root = if (MemoXPreferences.getInstance(context).dataInPublicFolder.value) {
         context.getPrivateAttachmentsRoot()
     } else context.externalMediaDirs.firstOrNull() ?: return null
-    return File(File(root, folder), filename).takeIf { it.isFile }
+    return File(File(root, folder), localName).takeIf { it.isFile }
 }
 
 /** Directory indexes are lazy. Only attachments retired by this operation are deletion candidates. */
-internal class SyncAttachments(private val context: ContextWrapper, private val store: SyncStore) : Closeable {
+internal class SyncAttachments(
+    private val context: ContextWrapper,
+    private val store: SyncStore,
+    private val legacySealed: MutableSet<String> = mutableSetOf(),
+) : Closeable {
     private val listed = mutableMapOf<String, MutableMap<String, RemoteFile>>()
     private val staged = mutableMapOf<File, File>()
     private val installed = mutableMapOf<File, File?>()
@@ -76,7 +96,7 @@ internal class SyncAttachments(private val context: ContextWrapper, private val 
     }
 
     fun upload(note: BaseNote, previous: BaseNote?) {
-        for (ref in note.attachments()) {
+        for (ref in note.attachments(versioned = true)) {
             val index = files(ref)
             val remote = index[ref.filename]
             // Only persistent files are eligible. A decrypted session cache is never a sync source.
@@ -96,19 +116,26 @@ internal class SyncAttachments(private val context: ContextWrapper, private val 
             if (ref.encrypted && note.payload?.attachments?.get(ref.name)?.size != file.length()) {
                 throw IOException("Incomplete encrypted attachment")
             }
-            if (remote?.size == file.length() && !changed) continue
+            if (remote != null) {
+                if (remote.size != file.length()) throw SyncConflict()
+                if (changed && !store.readListed(ref.directory, remote).bytes.contentEquals(file.readBytes())) {
+                    throw SyncConflict()
+                }
+                continue
+            }
             if (store is GitHubClient && file.length() > GitHubClient.MAX_BLOB_BYTES) {
                 throw IOException("GitHub attachment exceeds 16 MiB")
             }
-            val tag = store.write(ref.path, file.readBytes(), remote?.etag, createOnly = remote == null)
+            val tag = store.write(ref.path, file.readBytes(), createOnly = true)
             index[ref.filename] = RemoteFile(ref.filename, file.length(), tag)
         }
         if (previous != null) retire(previous)
+        legacySealed.remove(note.uuid)
     }
 
     fun download(note: BaseNote, previous: BaseNote?, lazy: Boolean = false, requested: Set<String>? = null) {
         val missing = mutableSetOf<String>()
-        for (ref in note.attachments()) {
+        for (ref in note.attachments(versioned = note.uuid !in legacySealed)) {
             if (requested != null && fingerprint(ref.path) !in requested) continue
             val file = ref.destination(context)
             if (file in staged) continue
@@ -132,16 +159,35 @@ internal class SyncAttachments(private val context: ContextWrapper, private val 
     }
 
     fun retire(note: BaseNote) {
-        retired.addAll(note.attachments())
+        retired.addAll(note.attachments(versioned = note.uuid !in legacySealed))
     }
 
-    fun removeRetired(remaining: Collection<BaseNote>) {
+    fun removeRetired(remaining: Collection<BaseNote>, local: Collection<BaseNote>) {
         if (retired.isEmpty()) return
+        val candidates = retired.associateByTo(mutableMapOf()) { it.path }
         for (note in remaining) {
-            retired.removeAll(note.attachments().toSet())
-            if (retired.isEmpty()) return
+            for (ref in note.attachments(versioned = note.uuid !in legacySealed)) candidates.remove(ref.path)
+            if (candidates.isEmpty()) return
         }
-        for (ref in retired) {
+        // A concurrent local edit can still veto deletion after finish(). Recover online-only
+        // files before either an immediate DELETE or a staged GitHub deletion becomes visible.
+        for (note in local) {
+            for (ref in note.attachments(versioned = note.uuid !in legacySealed)) {
+                if (ref.path !in candidates) continue
+                val destination = ref.destination(context)
+                if (destination.isFile) continue
+                val file = files(ref)[ref.filename] ?: throw IOException("Remote attachment is missing")
+                val data = store.readListed(ref.directory, file)
+                val temp = File.createTempFile("sync-", ".part", destination.parentFile)
+                try {
+                    temp.writeBytes(data.bytes)
+                    if (!destination.exists() && !temp.renameTo(destination)) throw IOException("Cannot recover attachment")
+                } finally {
+                    temp.delete()
+                }
+            }
+        }
+        for (ref in candidates.values) {
             val file = files(ref)[ref.filename] ?: continue
             store.delete(ref.path, file.etag)
         }
