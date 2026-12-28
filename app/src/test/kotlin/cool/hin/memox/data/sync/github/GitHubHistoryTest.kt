@@ -49,6 +49,7 @@ class GitHubHistoryTest {
     private val app = ApplicationProvider.getApplicationContext<Application>()
     private val db = Room.inMemoryDatabaseBuilder(app, MemoXDatabase::class.java).allowMainThreadQueries().build()
     private val notes = db.getBaseNoteDao()
+    private var activeDb = db
     private val prefs = MemoXPreferences.getInstance(app)
     private val uuid = "ebe80286-45a8-48bb-988c-12089674ed55"
     private val tip = "a".repeat(40)
@@ -99,6 +100,7 @@ class GitHubHistoryTest {
             "/git/trees/$tree" -> {
                 val entries = if (deleted) "" else listOf(
                     entry(notePath, json), entry("memoX/v2/attachments/files/before.pdf", "pdf"),
+                    entry("memoX/v2/attachments/files/plain.enc", "pdf"),
                     entry("memoX/v2/attachments/images/photo.jpg", "photo"),
                     entry("memoX/v2/attachments/audios/voice.m4a", "audio"),
                 ).joinToString(",")
@@ -116,7 +118,7 @@ class GitHubHistoryTest {
     }.build()
 
     private fun client() = GitHubClient("me/notes", "work/notes", credential, http, events)
-    private fun history() = GitHubHistory(app, db, { credential }) { _, _, _ -> client() }
+    private fun history() = GitHubHistory(app, { activeDb }, { credential }) { _, _, _ -> client() }
     private fun current() = V2NoteCodec.decode(data.toString().toByteArray(), uuid).copy(
         folder = Folder.NOTES, title = "Today", body = "Unsynced", version = 78,
     )
@@ -187,6 +189,52 @@ class GitHubHistoryTest {
         assertEquals("audio", File(app.getCurrentAudioDirectory(), copy.audios.single().name).readText())
     }
 
+    @Test fun plainEncAttachmentRestoresButTraversalIsRejected() = runBlocking {
+        notes.insert(current())
+        val file = data.getJSONArray("files").getJSONObject(0)
+        file.put("localName", "plain.enc")
+        history().versions(uuid, 1).single().preview()!!.restore()
+        val copy = notes.getAllForSync().single { it.uuid != uuid }
+        val restored = File(app.getCurrentFilesDirectory(), copy.files.single().localName)
+        assertEquals("enc", restored.extension)
+        assertEquals("pdf", restored.readText())
+        val snapshot = client().history(uuid, 1).single().open()!!
+        assertThrows(IOException::class.java) { snapshot.attachment("files", "../plain.enc") }
+        assertThrows(IOException::class.java) { snapshot.attachment("../notes", "plain.enc") }
+        assertEquals(2, notes.getAllForSync().size)
+    }
+
+    @Test fun storageSwitchInvalidatesPreviewBeforeDownload() = runBlocking {
+        notes.insert(current())
+        val preview = history().versions(uuid, 1).single().preview()!!
+        val initial = prefs.dataInPublicFolder.value
+        try {
+            prefs.dataInPublicFolder.save(!initial)
+            assertTrue(runCatching { preview.restore() }.exceptionOrNull() is GitHubHistory.TargetChanged)
+            assertFalse(calls.any { it.encodedPath.endsWith(hash("photo")) })
+            assertEquals("Unsynced", notes.getAllForSync().single().body)
+        } finally {
+            prefs.dataInPublicFolder.save(initial)
+        }
+    }
+
+    @Test fun databaseSwapDuringDownloadDiscardsPartialFilesAndCopy() = runBlocking {
+        notes.insert(current())
+        val preview = history().versions(uuid, 1).single().preview()!!
+        val images = app.getCurrentImagesDirectory()
+        val before = images.listFiles().orEmpty().toSet()
+        val replacement = Room.inMemoryDatabaseBuilder(app, MemoXDatabase::class.java).build()
+        try {
+            onFile = { activeDb = replacement }
+            assertTrue(runCatching { preview.restore() }.exceptionOrNull() is GitHubHistory.TargetChanged)
+            assertEquals(before, images.listFiles().orEmpty().toSet())
+            assertEquals("Unsynced", notes.getAllForSync().single().body)
+            assertTrue(replacement.getBaseNoteDao().getAllForSync().isEmpty())
+        } finally {
+            replacement.close()
+        }
+    }
+
     @Test fun deletedVersionHasNoPreviewAndEarlierChecklistRestoresWithoutRemovingTombstone() = runBlocking {
         val tombstone = NoteTombstone(uuid, 123, 78)
         db.getTombstoneDao().upsert(tombstone)
@@ -234,7 +282,16 @@ class GitHubHistoryTest {
         assertFalse(calls.any { it.encodedPath.endsWith(hash("photo")) })
     }
 
-    @Test fun dialogFiltersAndRequiresConfirmationBeforeCopying() {
+    private fun awaitUi(condition: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition() && System.nanoTime() < end) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.yield()
+        }
+        assertTrue(condition())
+    }
+
+    private fun openPreview(): GitHubHistoryDialog {
         runBlocking {
             notes.insert(current())
             notes.insert(current().copy(uuid = "7234b399-0f64-4d59-a120-ae5d03b8333b", title = "Other"))
@@ -246,14 +303,6 @@ class GitHubHistoryTest {
         val list = dialog.findViewById<ListView>(R.id.historyList)
         val search = dialog.findViewById<EditText>(R.id.historySearch)
         val action = dialog.findViewById<TextView>(R.id.historyAction)
-        fun awaitUi(condition: () -> Boolean) {
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (!condition() && System.nanoTime() < end) {
-                shadowOf(Looper.getMainLooper()).idle()
-                Thread.yield()
-            }
-            assertTrue(condition())
-        }
         awaitUi { list.count == 2 }
         search.setText("tod")
         awaitUi { list.count == 1 }
@@ -262,9 +311,40 @@ class GitHubHistoryTest {
         list.performItemClick(null, 0, 0)
         awaitUi { action.isShown && action.isEnabled }
         assertTrue(dialog.findViewById<TextView>(R.id.historyPreview).text.contains("# Original"))
+        return fragment
+    }
+
+    @Test fun backgroundLockClearsPreviewAndConfirmation() {
+        val fragment = openPreview()
+        val dialog = fragment.requireDialog()
+        val action = dialog.findViewById<TextView>(R.id.historyAction)
+        action.performClick()
+        runBlocking { notes.updateLocked(notes.getByUuid(uuid)!!.id, true) }
+        awaitUi { dialog.findViewById<TextView>(R.id.historyPreview).text.isEmpty() }
+        assertFalse(action.isShown)
+        assertFalse(action.hasOnClickListeners())
+        assertEquals(app.getString(R.string.history_protected), dialog.findViewById<TextView>(R.id.historyStatus).text)
+        fragment.dismiss()
+        fragment.parentFragmentManager.executePendingTransactions()
+    }
+
+    @Test fun protectedDeletionHidesOpenPreview() {
+        val fragment = openPreview()
+        val dialog = fragment.requireDialog()
+        runBlocking { db.getTombstoneDao().upsert(NoteTombstone(uuid, 123, 79, protectedContent = true)) }
+        awaitUi { dialog.findViewById<TextView>(R.id.historyPreview).text.isEmpty() }
+        assertFalse(dialog.findViewById<View>(R.id.historyAction).isShown)
+        fragment.dismiss()
+        fragment.parentFragmentManager.executePendingTransactions()
+    }
+
+    @Test fun dialogFiltersAndRequiresConfirmationBeforeCopying() {
+        val fragment = openPreview()
+        val dialog = fragment.requireDialog()
+        val action = dialog.findViewById<TextView>(R.id.historyAction)
         action.performClick()
         assertEquals(2, notes.getAll().size)
-        assertEquals(host.getString(R.string.history_confirm_copy), action.text.toString())
+        assertEquals(app.getString(R.string.history_confirm_copy), action.text.toString())
         action.performClick()
         awaitUi { !dialog.isShowing }
         assertEquals(3, notes.getAll().size)

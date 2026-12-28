@@ -15,12 +15,14 @@ import com.google.android.material.switchmaterial.SwitchMaterial
 import cool.hin.memox.R
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.presentation.activity.main.fragment.settings.GitHubSettingsDialog
+import cool.hin.memox.presentation.activity.main.fragment.settings.saveGitHubConfiguration
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_GITHUB
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_NONE
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_ONEDRIVE
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Companion.PROVIDER_WEBDAV
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -91,6 +93,23 @@ class GitHubSettingsTest {
         assertEquals(PROVIDER_WEBDAV, prefs.syncProvider.value)
         assertFalse(prefs.githubSyncEnabled.value)
         assertEquals("", prefs.githubRepository.value)
+    }
+
+    @Test
+    fun failedTokenReplacementPreservesAutomaticSyncAndTarget() = runBlocking {
+        prefs.githubRepository.save("owner/notes")
+        prefs.githubLastSyncTime.save(123L)
+        SyncRouter.configure(host, PROVIDER_GITHUB, enabled = true, autoSync = true)
+        val saved = prefs.saveGitHubConfiguration(host, "owner/new", "new-branch", "replacement", autoSync = false) {
+            throw SecurityException("Keystore unavailable")
+        }
+        assertFalse(saved)
+        assertEquals(PROVIDER_GITHUB, SyncRouter.autoSyncProvider(prefs))
+        assertTrue(prefs.githubSyncEnabled.value)
+        assertTrue(prefs.githubAutoSync.value)
+        assertEquals("owner/notes", prefs.githubRepository.getFreshValue())
+        assertEquals("main", prefs.githubBranch.getFreshValue())
+        assertEquals(123L, prefs.githubLastSyncTime.getFreshValue())
     }
 
     @Test

@@ -1,6 +1,7 @@
 package cool.hin.memox.data.sync.github
 
 import android.content.ContextWrapper
+import androidx.room.invalidationTrackerFlow
 import androidx.room.withTransaction
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
@@ -31,7 +32,7 @@ import org.json.JSONObject
 /** One browser session. Revisions and restore actions stay bound to its original target. */
 internal class GitHubHistory(
     private val context: ContextWrapper,
-    private val db: MemoXDatabase = MemoXDatabase.getDatabase(context, observePreferences = false).value,
+    private val currentDatabase: () -> MemoXDatabase = { MemoXDatabase.getDatabase(context, observePreferences = false).value },
     private val credential: () -> String = { MemoXPreferences.getInstance(context).githubToken.getFreshValue() },
     client: (String, String, String) -> GitHubClient = { repo, branch, token -> GitHubClient(repo, branch, token) },
 ) {
@@ -48,13 +49,20 @@ internal class GitHubHistory(
     )
 
     private val prefs = MemoXPreferences.getInstance(context)
+    private val db = currentDatabase()
+    private val publicStorage = prefs.dataInPublicFolder.value
+    // The preference may have changed before Room's replacement instance is posted.
+    private val matchesStorage = db.openHelper.databaseName?.let { name ->
+        context.getDatabasePath(name) == MemoXDatabase.getCurrentDatabaseFile(context)
+    } ?: true
     private val repo = prefs.githubRepository.getFreshValue()
     private val branch = prefs.githubBranch.getFreshValue()
     private val token = credential()
     private val github by lazy { client(repo, branch, token) }
 
     fun checkTarget() {
-        if (prefs.syncProvider.getFreshValue() != PROVIDER_GITHUB || !prefs.githubSyncEnabled.getFreshValue() ||
+        if (!matchesStorage || currentDatabase() !== db || prefs.dataInPublicFolder.getFreshValue() != publicStorage ||
+            prefs.syncProvider.getFreshValue() != PROVIDER_GITHUB || !prefs.githubSyncEnabled.getFreshValue() ||
             prefs.githubRepository.getFreshValue() != repo || prefs.githubBranch.getFreshValue() != branch ||
             token.isBlank() || credential() != token
         ) throw TargetChanged()
@@ -97,6 +105,11 @@ internal class GitHubHistory(
         if (local?.guarded() == true || removed?.protectedContent == true) throw Protected()
     }
 
+    /** The initial emission also covers changes between reading the revision and showing it. */
+    suspend fun observeSource(uuid: String) = withContext(Dispatchers.IO) {
+        db.invalidationTrackerFlow("BaseNote", "NoteTombstone").collect { checkSource(uuid) }
+    }
+
     suspend fun versions(uuid: String, page: Int): List<Version> = withContext(Dispatchers.IO) {
         checkSource(uuid)
         val revisions = github.history(uuid, page)
@@ -128,7 +141,9 @@ internal class GitHubHistory(
         val attachment = snapshot.attachment
         Preview(note.title, text, note.contentFormat == ContentFormat.MARKDOWN,
             note.images.size + note.files.size + note.audios.size) {
-            withContext(Dispatchers.IO) {
+            // Storage migration moves both the database and any files already downloaded.
+            V2SyncService.withWriter {
+                if (!db.isOpen) throw TargetChanged()
                 checkSource(uuid)
                 verify()
                 restore(note, attachment)
@@ -144,6 +159,8 @@ internal class GitHubHistory(
             currentCoroutineContext().ensureActive()
             checkTarget()
             val bytes = attachment(folder, name)
+            currentCoroutineContext().ensureActive()
+            checkTarget()
             val extension = name.substringAfterLast('.', "").takeIf { ext ->
                 ext.length in 1..16 && ext.all { it.isLetterOrDigit() }
             } ?: "bin"
@@ -156,29 +173,28 @@ internal class GitHubHistory(
             val images = note.images.map { it.copy(localName = download("images", it.localName, context.getCurrentImagesDirectory())) }
             val files = note.files.map { it.copy(localName = download("files", it.localName, context.getCurrentFilesDirectory())) }
             val audios = note.audios.map { it.copy(name = download("audios", it.name, context.getCurrentAudioDirectory())) }
-            V2SyncService.withWriter {
-                checkSource(note.uuid)
-                val now = System.currentTimeMillis()
-                val copy = note.copy(
-                    id = 0, uuid = newNoteUuid(), version = 1, timestamp = now, modifiedTimestamp = now,
-                    title = context.getString(R.string.history_copy_title, note.title).trim(),
-                    folder = Folder.NOTES, folderId = "", pinned = false, isPinnedToStatus = false,
-                    reminders = emptyList(), images = images, files = files, audios = audios,
-                )
-                // Cancellation between a successful Room commit and cleanup must not orphan the row.
-                withContext(NonCancellable) {
-                    db.withTransaction {
-                        checkSource(note.uuid)
-                        if (copy.labels.isNotEmpty()) {
-                            val labels = db.getLabelDao()
-                            val first = (labels.getMaxOrder() ?: -1) + 1
-                            labels.insert(copy.labels.mapIndexed { index, label -> Label(label, first + index) })
-                        }
-                        db.getBaseNoteDao().insert(copy)
-                        checkTarget()
+            if (!db.isOpen) throw TargetChanged()
+            checkSource(note.uuid)
+            val now = System.currentTimeMillis()
+            val copy = note.copy(
+                id = 0, uuid = newNoteUuid(), version = 1, timestamp = now, modifiedTimestamp = now,
+                title = context.getString(R.string.history_copy_title, note.title).trim(),
+                folder = Folder.NOTES, folderId = "", pinned = false, isPinnedToStatus = false,
+                reminders = emptyList(), images = images, files = files, audios = audios,
+            )
+            // Cancellation between a successful Room commit and cleanup must not orphan the row.
+            withContext(NonCancellable) {
+                db.withTransaction {
+                    checkSource(note.uuid)
+                    if (copy.labels.isNotEmpty()) {
+                        val labels = db.getLabelDao()
+                        val first = (labels.getMaxOrder() ?: -1) + 1
+                        labels.insert(copy.labels.mapIndexed { index, label -> Label(label, first + index) })
                     }
-                    committed = true
+                    db.getBaseNoteDao().insert(copy)
+                    checkTarget()
                 }
+                committed = true
             }
         } finally {
             if (!committed) created.forEach { it.delete() }

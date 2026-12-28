@@ -173,7 +173,7 @@ internal class GitHubClient(
                 files[path]?.let { note ->
                     Snapshot(readBlob(note).bytes, ::verifyRepository) { folder, name ->
                         val directory = "$ATTACHMENTS/$folder"
-                        if (directory !in directories || '/' in name || !safeName(name) || name.endsWith(".enc")) {
+                        if (directory !in directories || '/' in name || !safeName(name)) {
                             throw IOException("Invalid GitHub attachment")
                         }
                         val blob = files["$directory/$name"] ?: throw IOException("Missing GitHub attachment")

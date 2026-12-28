@@ -28,12 +28,14 @@ import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class GitHubHistoryDialog() : DialogFragment() {
     private var session: GitHubHistory? = null
     private var operation: Job? = null
+    private var previewObserver: Job? = null
 
     internal constructor(history: GitHubHistory) : this() { session = history }
 
@@ -62,6 +64,8 @@ class GitHubHistoryDialog() : DialogFragment() {
     override fun onDestroyView() {
         operation?.cancel()
         operation = null
+        previewObserver?.cancel()
+        previewObserver = null
         session = null
         super.onDestroyView()
     }
@@ -106,16 +110,9 @@ class GitHubHistoryDialog() : DialogFragment() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (!isActive) return@launch
                     when (e) {
-                        is GitHubHistory.TargetChanged, is GitHubHistory.Protected -> {
-                            views.historyPreview.text = null
-                            views.historyScroll.isVisible = false
-                            views.historyList.isVisible = false
-                            views.historySearch.isVisible = false
-                            views.historyAction.isVisible = false
-                            if (e is GitHubHistory.TargetChanged) back.isVisible = false
-                            status(if (e is GitHubHistory.Protected) R.string.history_protected else R.string.history_target_changed)
-                        }
+                        is GitHubHistory.TargetChanged, is GitHubHistory.Protected -> blockAccess(e)
                         else -> status(if (saving) R.string.history_copy_error else R.string.history_error)
                     }
                 } finally {
@@ -139,10 +136,34 @@ class GitHubHistoryDialog() : DialogFragment() {
             views.historyAction.setOnClickListener { click() }
         }
 
-        private fun rows(labels: List<String>, onClick: (Int) -> Unit) {
+        private fun clearPreview() {
+            previewObserver?.cancel()
+            previewObserver = null
             views.historyPreview.text = null
             views.historyScroll.isVisible = false
             views.historyAction.isVisible = false
+            views.historyAction.setOnClickListener(null)
+        }
+
+        private fun blockAccess(error: Exception) {
+            clearPreview()
+            views.historyList.isVisible = false
+            views.historyList.adapter = null
+            views.historyList.onItemClickListener = null
+            views.historySearch.isVisible = false
+            versions.clear()
+            notes = emptyList()
+            back.isVisible = error is GitHubHistory.Protected
+            back.setOnClickListener { load { showNotes(checkNotNull(session).notes()) } }
+            status(when (error) {
+                is GitHubHistory.Protected -> R.string.history_protected
+                is GitHubHistory.TargetChanged -> R.string.history_target_changed
+                else -> R.string.history_error
+            })
+        }
+
+        private fun rows(labels: List<String>, onClick: (Int) -> Unit) {
+            clearPreview()
             views.historyList.isVisible = labels.isNotEmpty()
             views.historyList.adapter = ArrayAdapter(dialog.context, android.R.layout.simple_list_item_1, labels)
             views.historyList.setOnItemClickListener { _, _, index, _ -> onClick(index) }
@@ -203,14 +224,25 @@ class GitHubHistoryDialog() : DialogFragment() {
                 back.setOnClickListener { showVersions(note, index) }
                 load {
                     val preview = versions[index].preview()
-                    if (preview == null) status(R.string.history_removed) else showPreview(preview)
+                    if (preview == null) status(R.string.history_removed) else showPreview(note.uuid, preview)
                 }
             }
             views.historyList.setSelection(position.coerceAtMost(versions.lastIndex).coerceAtLeast(0))
             if (more) action(R.string.history_more) { loadVersions(note) }
         }
 
-        private fun showPreview(preview: GitHubHistory.Preview) {
+        private fun showPreview(uuid: String, preview: GitHubHistory.Preview) {
+            previewObserver = lifecycleScope.launch {
+                try {
+                    checkNotNull(session).observeSource(uuid)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!isActive) return@launch
+                    operation?.cancel()
+                    blockAccess(e)
+                }
+            }
             val format = getString(if (preview.markdown) R.string.history_markdown else R.string.history_text)
             views.historyStatus.text = getString(R.string.history_preview_info, format, preview.attachments)
             views.historyScroll.isVisible = true

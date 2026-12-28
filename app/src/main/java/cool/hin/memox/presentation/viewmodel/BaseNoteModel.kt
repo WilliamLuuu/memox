@@ -310,7 +310,7 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun enableDataInPublic(callback: (() -> Unit)? = null) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            cool.hin.memox.data.sync.V2SyncService.withWriter {
                 val database = MemoXDatabase.getDatabase(app, observePreferences = false).value
                 database.checkpoint()
                 val targetDirectory = MemoXDatabase.getExternalDatabaseFile(app).parentFile
@@ -334,15 +334,15 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                     )
                 }
                 app.migrateAllAttachments(toPrivate = false)
+                preferences.dataInPublicFolder.save(true)
             }
-            savePreference(preferences.dataInPublicFolder, true)
             callback?.invoke()
         }
     }
 
     fun disableDataInPublic(callback: (() -> Unit)? = null) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            cool.hin.memox.data.sync.V2SyncService.withWriter {
                 val database = MemoXDatabase.getDatabase(app, observePreferences = false).value
                 database.checkpoint()
                 val targetDirectory = MemoXDatabase.getInternalDatabaseFile(app).parentFile
@@ -366,8 +366,8 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                     )
                 }
                 app.migrateAllAttachments(toPrivate = true)
+                preferences.dataInPublicFolder.save(false)
             }
-            savePreference(preferences.dataInPublicFolder, false)
             callback?.invoke()
         }
     }

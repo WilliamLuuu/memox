@@ -1,6 +1,7 @@
 package cool.hin.memox.presentation.activity.main.fragment.settings
 
 import android.app.Dialog
+import android.content.Context
 import android.content.DialogInterface
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -38,6 +39,32 @@ internal fun TextView.observeGitHubStatus(owner: LifecycleOwner, prefs: MemoXPre
     prefs.githubSyncEnabled.observe(owner) { update() }
     prefs.githubLastSyncTime.observe(owner) { update() }
     prefs.githubSyncFailed.observe(owner) { update() }
+}
+
+/** Keep workers from reading a replacement token together with the old repository. */
+internal suspend fun MemoXPreferences.saveGitHubConfiguration(
+    context: Context,
+    repository: String,
+    branch: String,
+    replacement: String,
+    autoSync: Boolean,
+    writeToken: (String) -> Unit = { githubToken.save(it) },
+): Boolean = V2SyncService.withWriter {
+    if (replacement.isNotEmpty()) {
+        try {
+            writeToken(replacement)
+        } catch (_: Exception) {
+            return@withWriter false
+        }
+    }
+    if (repository != githubRepository.value || branch != githubBranch.value) {
+        githubRepository.save(repository)
+        githubBranch.save(branch)
+        githubLastSyncTime.save(0L)
+        githubSyncFailed.save(false)
+    }
+    SyncRouter.configure(context, PROVIDER_GITHUB, enabled = true, autoSync = autoSync)
+    true
 }
 
 class GitHubSettingsDialog : DialogFragment() {
@@ -126,7 +153,12 @@ class GitHubSettingsDialog : DialogFragment() {
                 return
             }
             githubSyncEnabledSwitch.isChecked = false
-            if (!saveToken("")) return
+            try {
+                prefs.githubToken.save("")
+            } catch (_: Exception) {
+                githubStatusText.setText(R.string.github_token_unavailable)
+                return
+            }
             githubTokenInput.text?.clear()
             prefs.githubRepository.save("")
             prefs.githubBranch.save("main")
@@ -188,22 +220,14 @@ class GitHubSettingsDialog : DialogFragment() {
                         return@launch
                     }
                 }
-                if (changed || replacement.isNotEmpty()) {
-                    if (prefs.githubSyncEnabled.value) {
-                        SyncRouter.configure(host, PROVIDER_GITHUB, enabled = false, autoSync = false)
-                    }
-                    if (replacement.isNotEmpty() && !saveToken(token)) return@launch
-                    githubTokenInput.text?.clear()
-                    if (changed) {
-                        prefs.githubRepository.save(repository)
-                        prefs.githubBranch.save(branch)
-                        prefs.githubLastSyncTime.save(0L)
-                        prefs.githubSyncFailed.save(false)
-                    }
-                    updateTokenHint()
-                    updateLastSync()
+                val saved = prefs.saveGitHubConfiguration(host, repository, branch, replacement, githubAutoSyncSwitch.isChecked)
+                if (!saved) {
+                    githubStatusText.setText(R.string.github_token_unavailable)
+                    return@launch
                 }
-                SyncRouter.configure(host, PROVIDER_GITHUB, enabled = true, autoSync = githubAutoSyncSwitch.isChecked)
+                githubTokenInput.text?.clear()
+                updateTokenHint()
+                updateLastSync()
                 if (action == Action.SAVE) {
                     dismiss()
                     return@launch
@@ -225,14 +249,6 @@ class GitHubSettingsDialog : DialogFragment() {
                 }
             }
         }
-    }
-
-    private fun DialogGithubSettingsBinding.saveToken(value: String): Boolean = try {
-        prefs.githubToken.save(value)
-        true
-    } catch (_: Exception) {
-        githubStatusText.setText(R.string.github_token_unavailable)
-        false
     }
 
     companion object {
