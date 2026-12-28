@@ -96,6 +96,9 @@ internal data class SyncLabels(val labels: Set<String>, val hidden: Set<String>)
     }
 }
 
+private fun Set<String>.applyHiddenChanges(before: Set<String>, after: Set<String>): Set<String> =
+    if (before == after) this else (this + (after - before)) - (before - after)
+
 /** Hidden labels use a per-target three-way merge so that an explicit unhide can propagate. */
 internal class LabelMerge(
     context: Context,
@@ -114,7 +117,7 @@ internal class LabelMerge(
         mode == SyncMode.DOWNLOAD -> document.remote
         else -> {
             val remote = document.remote
-            val hidden = (remote.hidden + (local.hidden - base)) - (base - local.hidden)
+            val hidden = remote.hidden.applyHiddenChanges(base, local.hidden)
             SyncLabels(local.labels + remote.labels, hidden)
         }
     }
@@ -137,8 +140,8 @@ internal class LabelMerge(
                 dao.insert((merged.labels - local.labels).mapIndexed { i, value -> Label(value, start + i) })
             }
             if (merged.hidden != local.hidden) {
-                if (preferences.labelsHidden.getFreshValue() != local.hidden) return
-                preferences.labelsHidden.save(merged.hidden)
+                // Replay edits made during I/O. Only the published set is the next common base.
+                preferences.labelsHidden.update { current -> merged.hidden.applyHiddenChanges(local.hidden, current) }
             }
         }
         if (base != merged.hidden && (mode != SyncMode.UPLOAD || merged.hidden == local.hidden)) {

@@ -869,18 +869,13 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
     fun deleteLabel(value: String) {
         viewModelScope.launch(Dispatchers.IO) {
             commonDao.deleteLabel(value)
+            preferences.labelsHidden.update { hidden -> if (value in hidden) hidden - value else hidden }
             homeFilter.value = homeFilter.value.withLabelChange(value, null)
-        }
-        val labelsHiddenPreference = preferences.labelsHidden
-        val labelsHidden = labelsHiddenPreference.value.toMutableSet()
-        if (labelsHidden.contains(value)) {
-            labelsHidden.remove(value)
-            savePreference(labelsHiddenPreference, labelsHidden)
+            SyncRouter.syncNow(getApplication())
         }
         if (preferences.startView.value == value) {
             savePreference(preferences.startView, START_VIEW_DEFAULT)
         }
-        SyncRouter.syncNow(getApplication())
     }
 
     fun insertLabel(label: String, onComplete: (success: Boolean) -> Unit) =
@@ -897,19 +892,17 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun updateLabel(oldValue: String, newValue: String, onComplete: (success: Boolean) -> Unit) {
-        executeAsyncWithCallback({ commonDao.updateLabel(oldValue, newValue) }) { success ->
+        executeAsyncWithCallback({
+            commonDao.updateLabel(oldValue, newValue)
+            preferences.labelsHidden.update { hidden ->
+                if (oldValue in hidden) hidden - oldValue + newValue else hidden
+            }
+        }) { success ->
             if (success) {
                 homeFilter.value = homeFilter.value.withLabelChange(oldValue, newValue)
                 SyncRouter.syncNow(getApplication())
             }
             onComplete(success)
-        }
-        val labelsHiddenPreference = preferences.labelsHidden
-        val labelsHidden = labelsHiddenPreference.value.toMutableSet()
-        if (labelsHidden.contains(oldValue)) {
-            labelsHidden.remove(oldValue)
-            labelsHidden.add(newValue)
-            savePreference(labelsHiddenPreference, labelsHidden)
         }
     }
 

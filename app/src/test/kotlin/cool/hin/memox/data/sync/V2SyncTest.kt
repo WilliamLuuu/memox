@@ -60,7 +60,11 @@ class V2SyncTest {
         uuid = uuid(i), version = 1,
     )
 
-    @After fun close() = db.close()
+    @After fun close() {
+        db.close()
+        // Robolectric can reuse the application's preference singleton across test methods.
+        MemoXPreferences.getInstance(app).labelsHidden.update { emptySet() }
+    }
 
     private suspend fun sync(mode: SyncMode = SyncMode.BOTH, target: String = "server-a") {
         V2Sync(app, db, store, target).run(mode)
@@ -387,11 +391,33 @@ class V2SyncTest {
         store.seed(labels, """{"labels":["A","B"],"hiddenLabels":["B"]}""")
         store.beforeFinish = { prefs.labelsHidden.save(setOf("A")) }
         sync()
-        assertEquals(setOf("A"), prefs.labelsHidden.value)
+        assertTrue(prefs.labelsHidden.value.isEmpty())
         store.beforeFinish = null
         sync()
         assertTrue(prefs.labelsHidden.value.isEmpty())
         assertEquals(0, JSONObject(store.files.getValue(labels).bytes.decodeToString()).getJSONArray("hiddenLabels").length())
+    }
+
+    @Test fun unhideDuringFirstPublicationIsReplayedAlongsideRemoteHide() = runBlocking {
+        val hidden = MemoXPreferences.getInstance(app).labelsHidden
+        hidden.save(setOf("A"))
+        store.seed(labels, """{"labels":["A","B","C"],"hiddenLabels":["B"]}""")
+        store.beforeFinish = { hidden.save(emptySet()) }
+        sync()
+        assertEquals(setOf("B"), hidden.getFreshValue())
+        store.beforeFinish = null
+        sync()
+        assertEquals(setOf("B"), SyncLabels.decode(JSONObject(store.files.getValue(labels).bytes.decodeToString())).hidden)
+        store.seed(labels, """{"labels":["A","B","C"],"hiddenLabels":[]}""")
+        store.beforeFinish = { hidden.save(setOf("B", "C")) }
+        sync()
+        assertEquals(setOf("C"), hidden.getFreshValue())
+        store.beforeFinish = null
+        sync()
+        assertEquals(setOf("C"), SyncLabels.decode(JSONObject(store.files.getValue(labels).bytes.decodeToString())).hidden)
+        store.resetCounts()
+        sync()
+        assertTrue(store.puts.isEmpty() && store.gets.isEmpty())
     }
 
     @Test fun failedConditionalWriteKeepsBothVersionsAndReportsConflict() = runBlocking {
