@@ -21,6 +21,10 @@ interface TombstoneDao {
     @Query("UPDATE NoteTombstone SET pendingRemote = 0 WHERE uuid = :uuid")
     suspend fun markRemoteApplied(uuid: String)
 
+    /** Only for a newer edit that supersedes this exact deletion, including queued deletes. */
+    @Query("DELETE FROM NoteTombstone WHERE uuid = :uuid AND deletedAt = :deletedAt")
+    suspend fun removeSuperseded(uuid: String, deletedAt: Long)
+
     @Query("DELETE FROM NoteTombstone WHERE uuid = :uuid AND pendingRemote = 0")
     suspend fun removeApplied(uuid: String)
 }
