@@ -99,6 +99,11 @@ class SettingsFragment : Fragment() {
             setupBackup(binding)
             setupWebDav(binding)
             setupOneDrive(binding)
+            binding.GitHubSync.Title.setText(R.string.github_sync)
+            binding.GitHubSync.Value.observeGitHubStatus(viewLifecycleOwner, this)
+            binding.GitHubSync.root.setOnClickListener {
+                GitHubSettingsDialog().show(childFragmentManager, GitHubSettingsDialog.TAG)
+            }
             if (arguments?.getString(EXTRA_SETTINGS_CATEGORY) == CATEGORY_DATA) {
                 setupSecurity(binding)
                 setupAgentApi(binding)

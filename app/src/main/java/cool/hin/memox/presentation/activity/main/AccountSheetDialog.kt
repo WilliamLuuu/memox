@@ -7,6 +7,8 @@ import android.view.ViewGroup
 import android.widget.TextView
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import cool.hin.memox.R
+import cool.hin.memox.presentation.activity.main.fragment.settings.GitHubSettingsDialog
+import cool.hin.memox.presentation.activity.main.fragment.settings.observeGitHubStatus
 import cool.hin.memox.presentation.activity.main.fragment.settings.OneDriveSettingsDialog
 import cool.hin.memox.presentation.activity.main.fragment.settings.WebDavSettingsDialog
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
@@ -42,6 +44,11 @@ class AccountSheetDialog : BottomSheetDialogFragment() {
                 requireActivity().supportFragmentManager,
                 WebDavSettingsDialog.TAG,
             )
+        }
+        view.findViewById<TextView>(R.id.githubStatus).observeGitHubStatus(viewLifecycleOwner, prefs)
+        view.findViewById<View>(R.id.githubRow).setOnClickListener {
+            dismiss()
+            GitHubSettingsDialog().show(requireActivity().supportFragmentManager, GitHubSettingsDialog.TAG)
         }
         return view
     }

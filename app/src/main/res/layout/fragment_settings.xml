@@ -235,6 +235,10 @@
                 <include
                     layout="@layout/preference"
                     android:id="@+id/OneDriveSync" />
+
+                <include
+                    layout="@layout/preference"
+                    android:id="@+id/GitHubSync" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
