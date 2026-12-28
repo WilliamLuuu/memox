@@ -1,5 +1,9 @@
 package cool.hin.memox.presentation.activity.main.fragment.settings
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -8,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.method.PasswordTransformationMethod
 import android.util.Log
@@ -282,22 +287,7 @@ class SettingsFragment : Fragment() {
                 val generation = ++startGeneration
                 cool.hin.memox.data.agent.AgentApiService.start(requireContext())
                 checkStartResult(generation)
-                MaterialAlertDialogBuilder(requireContext())
-                    .setTitle(R.string.agent_api_title)
-                    .setMessage(
-                        getString(R.string.agent_api_token) +
-                            ": " +
-                            token +
-                            "\n\n" +
-                            getString(
-                                R.string.agent_api_endpoint,
-                                cool.hin.memox.data.agent.AgentApiServer.formatEndpoint(
-                                    preferences.agentApiHost.value,
-                                ),
-                            )
-                    )
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show()
+                requireContext().showPairingDialog(token, preferences.agentApiHost.value)
             } else {
                 cool.hin.memox.data.agent.AgentApiService.stop(requireContext())
             }
@@ -1364,4 +1354,23 @@ class SettingsFragment : Fragment() {
         const val CATEGORY_DATA = "data"
         const val CATEGORY_ABOUT = "about"
     }
+}
+
+internal fun Context.showPairingDialog(token: String, host: String): androidx.appcompat.app.AlertDialog {
+    val url = cool.hin.memox.data.agent.AgentApiServer.formatEndpoint(host)
+    val endpoint = getString(R.string.agent_api_endpoint, url)
+    return MaterialAlertDialogBuilder(this)
+        .setTitle(R.string.agent_api_title)
+        .setMessage("${getString(R.string.agent_api_token)}: $token\n\n$endpoint")
+        .setNeutralButton(R.string.agent_api_copy_token) { _, _ ->
+            val clip = ClipData.newPlainText(getString(R.string.agent_api_token), token)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            ContextCompat.getSystemService(this, ClipboardManager::class.java)?.setPrimaryClip(clip)
+        }
+        .setPositiveButton(android.R.string.ok, null)
+        .show()
 }

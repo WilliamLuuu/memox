@@ -531,6 +531,7 @@
     <string name="discard_changes">放弃</string>
     <string name="agent_api_title">本地 Agent API</string>
     <string name="agent_api_token">配对令牌</string>
+    <string name="agent_api_copy_token">复制令牌</string>
     <string name="agent_api_host">监听地址</string>
     <string name="agent_api_host_hint">127.0.0.1 仅本机；0.0.0.0 监听所有网卡（局域网）。始终需要令牌鉴权。</string>
     <string name="agent_api_host_invalid">请输入有效的 IP 地址或 0.0.0.0。</string>

@@ -25,7 +25,7 @@ memoX 内置一个带版本的 HTTP API，供桌面 MCP adapter、脚本或其�
 Authorization: Bearer <token>
 ```
 
-- 令牌在首次开启 API 时生成，保存在加密偏好 `agentApiToken` 中；设置页弹窗会显示。
+- 首次开启 API 时会生成令牌，保存在加密偏好 `agentApiToken` 中。设置页弹窗显示令牌和地址，点击“复制令牌”只复制令牌。请勿将令牌发给他人。
 - 令牌错误返回 `401`，响应体为 `{"error":"unauthorized"}`。
 - 只读操作不需要额外头；读取加密笔记正文时需额外传 `X-Memox-Recovery: <归档密码>`。
 

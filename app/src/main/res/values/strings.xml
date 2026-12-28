@@ -572,6 +572,7 @@
     <string name="discard_changes">Discard</string>
     <string name="agent_api_title">Local Agent API</string>
     <string name="agent_api_token">Paired token</string>
+    <string name="agent_api_copy_token">Copy token</string>
     <string name="agent_api_host">Bind address</string>
     <string name="agent_api_host_hint">127.0.0.1 = this device only; 0.0.0.0 = all interfaces (LAN). Token authentication is always required.</string>
     <string name="agent_api_host_invalid">Enter a valid IP address or 0.0.0.0.</string>
