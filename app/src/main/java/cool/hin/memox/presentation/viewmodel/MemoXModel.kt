@@ -38,10 +38,15 @@ import cool.hin.memox.data.model.ProtectedPayload
 import cool.hin.memox.data.model.attachmentsDifferFrom
 import cool.hin.memox.data.model.copy
 import cool.hin.memox.data.model.deepCopy
+import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.sync.SyncRouter
+import cool.hin.memox.data.sync.missingFiles
 import cool.hin.memox.data.security.NoteCrypto
-import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
+import cool.hin.memox.presentation.InlineImageReference
 import cool.hin.memox.presentation.InlineImageSpan
+import cool.hin.memox.presentation.attachDownloadedImages
+import cool.hin.memox.presentation.bindInlineImages
+import cool.hin.memox.presentation.inlineImageAttachments
 import cool.hin.memox.presentation.activity.note.reminders.ReminderReceiver
 import cool.hin.memox.presentation.activity.note.reminders.RemindersActivity.Companion.NEW_REMINDER_ID
 import cool.hin.memox.presentation.applySpans
@@ -105,6 +110,19 @@ fun commitTimestamp(current: BaseNote, original: BaseNote?): Long =
     } else {
         current.modifiedTimestamp
     }
+
+/** A queued download can outlive deletions in the editor, including unsaved draft edits. */
+internal suspend fun BaseNote.hasPendingAttachments(
+    app: Application,
+    images: List<FileAttachment>,
+    files: List<FileAttachment>,
+    audios: List<Audio>,
+): Boolean {
+    if (!DeferredAttachments.pending(app, uuid)) return false
+    return withContext(Dispatchers.IO) {
+        copy(images = images, files = files, audios = audios).missingFiles(app).isNotEmpty()
+    }
+}
 
 class MemoXModel(private val app: Application) : AndroidViewModel(app) {
 
@@ -319,85 +337,41 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Re-derives the `images` list from the [body]'s [InlineImageSpan]s (in text order). The N-th
-     * [IMAGE_PLACEHOLDER] maps to the N-th image: if a span is present its [FileAttachment] is
-     * used, otherwise the existing list entry at that index is reused as a fallback (this keeps
-     * images intact even when spans are temporarily absent, e.g. after undo/redo on very large
-     * notes whose state was compressed). No image files are deleted here ? orphaned files are
-     * cleaned up later by [cool.hin.memox.utils.CleanupMissingAttachmentsWorker].
-     */
+    /** Deleted images stay on disk for undo until the orphan cleanup worker runs. */
     fun syncImagesFromBody() {
-        if (type != Type.NOTE) {
-            return
-        }
-        val current = images.value
-        val text = body
-        val result = ArrayList<FileAttachment>()
-        var placeholderIdx = 0
-        for (i in 0 until text.length) {
-            if (text[i] == IMAGE_PLACEHOLDER) {
-                val span = text.getSpans(i, i + 1, InlineImageSpan::class.java).firstOrNull()
-                val attachment = span?.attachment ?: current.getOrNull(placeholderIdx)
-                if (attachment != null) {
-                    result.add(attachment)
-                }
-                placeholderIdx++
-            }
-        }
-        if (result != current) {
+        if (type != Type.NOTE) return
+        val result = body.inlineImageAttachments()
+        if (result != images.value) {
             images.value = result
             viewModelScope.launch { updateImages() }
             SyncRouter.syncNow(app)
         }
     }
 
-    /**
-     * Ensures the body contains one [IMAGE_PLACEHOLDER] per image (appending placeholders at the
-     * end for legacy notes whose images used to live in the top gallery) and attaches an
-     * [InlineImageSpan] to each placeholder. Must run after the body and `images` have been loaded
-     * in [setState] and before the body is bound to the editor.
-     */
-    private suspend fun reconcileAndAttachInlineImages() {
-        if (type != Type.NOTE) {
-            return
-        }
-        val imgs = images.value
-        if (imgs.isEmpty()) {
-            return
-        }
-        val textStr = body.toString()
-        val placeholderCount = textStr.count { it == IMAGE_PLACEHOLDER }
-        if (placeholderCount < imgs.size) {
-            // Legacy migration: images existed only in the gallery list, not inline in the body.
-            // Append a placeholder for each missing image so it renders inline at the end.
-            val toAppend = imgs.size - placeholderCount
-            val builder = SpannableStringBuilder(body)
-            repeat(toAppend) { builder.append(IMAGE_PLACEHOLDER) }
-            body = builder
-        }
-        val finalText = body.toString()
-        val positions = ArrayList<Int>()
-        for (i in finalText.indices) {
-            if (finalText[i] == IMAGE_PLACEHOLDER) {
-                positions.add(i)
+    internal suspend fun reconcileAndAttachInlineImages() {
+        if (type != Type.NOTE || images.value.isEmpty()) return
+        val text = body
+        val references = text.bindInlineImages(images.value)
+        text.attachDownloadedImages(loadInlineImages(references))
+    }
+
+    internal suspend fun loadInlineImages(references: List<InlineImageReference>) =
+        withContext(Dispatchers.IO) {
+            references.mapNotNull { reference ->
+                loadInlineImageSpan(reference.attachment)?.let { reference to it }
             }
         }
-        val spansToAttach =
-            withContext(Dispatchers.IO) {
-                positions.mapIndexedNotNull { index, pos ->
-                    if (index >= imgs.size) {
-                        null
-                    } else {
-                        loadInlineImageSpan(imgs[index])?.let { pos to it }
-                    }
-                }
-            }
-        for ((pos, span) in spansToAttach) {
-            try {
-                body.setSpan(span, pos, pos + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            } catch (_: Exception) {
-                // Ignore spans that fail to attach (e.g. index out of bounds after edits).
+
+    internal suspend fun hasPendingAttachments(): Boolean {
+        val original = originalNote ?: return false
+        // The user can still edit attachments while the filesystem check runs.
+        while (true) {
+            val currentImages = images.value
+            val currentFiles = files.value
+            val currentAudios = audios.value
+            val missing = original.hasPendingAttachments(app, currentImages, currentFiles, currentAudios)
+            if (currentImages == images.value && currentFiles == files.value && currentAudios == audios.value) {
+                return missing
             }
         }
     }

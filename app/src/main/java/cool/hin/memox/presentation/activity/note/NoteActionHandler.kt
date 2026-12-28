@@ -20,7 +20,6 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
-import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.databinding.DialogInputBinding
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.BaseNote
@@ -248,7 +247,7 @@ class NoteActionHandler(
             EditAction.DELETE -> delete()
             EditAction.DELETE_FOREVER -> deleteForever()
             EditAction.RESTORE -> restore()
-            EditAction.LOCK_NOTE -> toggleNoteLock()
+            EditAction.LOCK_NOTE -> activity.lifecycleScope.launch { toggleNoteLock() }
             EditAction.ATTACH_FILE -> attachFiles()
             EditAction.LINK_NOTE -> addNoteLink()
         }
@@ -259,9 +258,12 @@ class NoteActionHandler(
         activity.bindPinned()
     }
 
-    private fun toggleNoteLock() {
+    private suspend fun toggleNoteLock() {
         if (!notallyModel.locked) {
-            if (notallyModel.originalNote?.let { DeferredAttachments.pending(activity, it.uuid) } == true) {
+            val noteId = notallyModel.id
+            val pending = notallyModel.hasPendingAttachments()
+            if (notallyModel.id != noteId || notallyModel.locked) return
+            if (pending) {
                 activity.showToast(R.string.sync_need_local_attachments)
                 return
             }

@@ -31,7 +31,9 @@ import cool.hin.memox.databinding.ActivityEditBinding
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.presentation.InlineImageSpan
 import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
-import cool.hin.memox.presentation.activity.note.attachDownloadedImages
+import cool.hin.memox.presentation.attachDownloadedImages
+import cool.hin.memox.presentation.bindInlineImages
+import cool.hin.memox.presentation.inlineImageAttachments
 import cool.hin.memox.presentation.activity.main.fragment.settings.showPairingDialog
 import cool.hin.memox.presentation.activity.note.configureSourceActions
 import cool.hin.memox.presentation.activity.note.setupBodySpace
@@ -212,20 +214,63 @@ class MarkdownEditingTest {
     @Test fun downloadedImageUsesTheLivePlaceholderAndPreservesNewEditsAndSelection() {
         showBody("abc$IMAGE_PLACEHOLDER")
         val text = body.editableText
+        val image = FileAttachment("one.png", "photo.png", "image/png")
+        val reference = text.bindInlineImages(listOf(image)).single()
         text.insert(0, "new ")
         body.setSelection(6, 4)
-        val image = FileAttachment("one.png", "photo.png", "image/png")
         val drawable = android.graphics.drawable.ColorDrawable().apply { setBounds(0, 0, 2, 2) }
         val imageSpan = InlineImageSpan(drawable, image)
-        text.attachDownloadedImages(listOf(imageSpan))
+        text.attachDownloadedImages(listOf(reference to imageSpan))
         assertEquals("new abc$IMAGE_PLACEHOLDER", text.toString())
         assertEquals(7, text.getSpanStart(imageSpan))
         assertEquals(6, body.selectionStart)
         assertEquals(4, body.selectionEnd)
         text.delete(7, 8)
-        text.attachDownloadedImages(listOf(imageSpan))
+        text.attachDownloadedImages(listOf(reference to imageSpan))
         assertEquals("new abc", text.toString())
         assertEquals(-1, text.getSpanStart(imageSpan))
+    }
+
+    @Test fun downloadAfterOfflineDeleteOnlyRendersTheSurvivingImage() {
+        showBody("$IMAGE_PLACEHOLDER text $IMAGE_PLACEHOLDER")
+        val text = body.editableText
+        val first = FileAttachment("a.png", "photo.png", "image/png")
+        val second = FileAttachment("b.png", "photo.png", "image/png")
+        val (a, b) = text.bindInlineImages(listOf(first, second))
+        text.delete(0, 1)
+        text.insert(0, "new ")
+        body.setSelection(4, 1)
+        assertEquals(listOf(second), text.inlineImageAttachments())
+
+        val drawable = android.graphics.drawable.ColorDrawable().apply { setBounds(0, 0, 2, 2) }
+        val stale = InlineImageSpan(drawable, first)
+        val live = InlineImageSpan(drawable, second)
+        text.attachDownloadedImages(listOf(a to stale, b to live))
+        assertEquals(-1, text.getSpanStart(stale))
+        assertEquals(text.lastIndex, text.getSpanStart(live))
+        assertEquals("new  text $IMAGE_PLACEHOLDER", text.toString())
+        assertEquals(4, body.selectionStart)
+        assertEquals(1, body.selectionEnd)
+    }
+
+    @Test fun lateDownloadFollowsMovedImageAndSkipsReplacedPlaceholder() {
+        showBody("$IMAGE_PLACEHOLDER-$IMAGE_PLACEHOLDER")
+        val text = body.editableText
+        val first = FileAttachment("a.png", "photo.png", "image/png")
+        val second = FileAttachment("b.png", "photo.png", "image/png")
+        val (a, b) = text.bindInlineImages(listOf(first, second))
+        val moved = text.subSequence(2, 3)
+        text.delete(2, 3)
+        text.insert(0, moved)
+        assertEquals(listOf(second, first), text.inlineImageAttachments())
+        text.replace(1, 2, "replacement")
+        val drawable = android.graphics.drawable.ColorDrawable().apply { setBounds(0, 0, 2, 2) }
+        val stale = InlineImageSpan(drawable, first)
+        val live = InlineImageSpan(drawable, second)
+        text.attachDownloadedImages(listOf(a to stale, b to live))
+        assertEquals(0, text.getSpanStart(live))
+        assertEquals(-1, text.getSpanStart(stale))
+        assertEquals(listOf(second), text.inlineImageAttachments())
     }
 
     @Test

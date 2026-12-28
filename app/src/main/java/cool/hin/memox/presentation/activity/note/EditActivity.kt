@@ -57,7 +57,10 @@ import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.databinding.ActivityEditBinding
 import cool.hin.memox.databinding.DialogInputBinding
 import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
-import cool.hin.memox.presentation.InlineImageSpan
+import cool.hin.memox.presentation.InlineImageReference
+import cool.hin.memox.presentation.attachDownloadedImages
+import cool.hin.memox.presentation.inlineImageReferences
+import cool.hin.memox.presentation.placeInlineImage
 import cool.hin.memox.presentation.activity.LockedActivity
 import cool.hin.memox.presentation.activity.main.MainActivity
 import cool.hin.memox.presentation.activity.main.MainActivity.Companion.EXTRA_FRAGMENT_TO_OPEN
@@ -328,7 +331,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun draftKey(): String =
         notallyModel.originalNote?.uuid?.takeIf { it.isNotEmpty() } ?: "local-${notallyModel.id}"
 
-    private fun restoreDraft() {
+    private suspend fun restoreDraft() {
         if (!isAskOnExit() || notallyModel.protection.isEncrypted) return
         val draft = cool.hin.memox.data.note.NoteDraftStore.load(this, draftKey()) ?: return
         if (draft.modifiedAt <= notallyModel.modifiedTimestamp) {
@@ -342,6 +345,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         notallyModel.files.value = draft.files
         notallyModel.audios.value = draft.audios
         notallyModel.modifiedTimestamp = draft.modifiedAt
+        notallyModel.reconcileAndAttachInlineImages()
     }
 
     private fun saveDraft() {
@@ -978,7 +982,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
                     var pos = startPos.coerceIn(0, text.length)
                     spans.forEach { span ->
                         text.insert(pos, IMAGE_PLACEHOLDER.toString())
-                        text.setSpan(span, pos, pos + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        text.placeInlineImage(pos, InlineImageReference(span.attachment, span))
                         pos += 1
                     }
                 }
@@ -987,7 +991,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     }
 
     /**
-     * Removes the inline image placeholders (and their [InlineImageSpan]s) whose attachment matches
+     * Removes the inline image placeholders whose attachment matches
      * one of [attachments] from the note body. The change goes through the change history
      * (undoable) and triggers [MemoXModel.syncImagesFromBody] so the `images` list and database
      * stay in sync. Used when an image is deleted from the full-screen viewer for NOTE-type notes.
@@ -1000,22 +1004,11 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         }
         val localNames = attachments.map { it.localName }.toSet()
         binding.EnterBody.changeTextWithHistory { text ->
-            // Collect placeholder indices to remove, then delete from the end so earlier indices
-            // stay valid.
-            val toRemove = ArrayList<Int>()
-            for (i in 0 until text.length) {
-                if (text[i] == IMAGE_PLACEHOLDER) {
-                    val span = text.getSpans(i, i + 1, InlineImageSpan::class.java).firstOrNull()
-                    if (span != null && span.attachment.localName in localNames) {
-                        toRemove.add(i)
-                    }
+            for (reference in text.inlineImageReferences()) {
+                val position = text.getSpanStart(reference)
+                if (reference.attachment.localName in localNames && text[position] == IMAGE_PLACEHOLDER) {
+                    text.delete(position, position + 1)
                 }
-            }
-            for (idx in toRemove.asReversed()) {
-                text.getSpans(idx, idx + 1, InlineImageSpan::class.java).forEach {
-                    text.removeSpan(it)
-                }
-                text.delete(idx, idx + 1)
             }
         }
     }
@@ -1045,11 +1038,13 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
                 binding.ImagePreview.adapter?.notifyDataSetChanged()
                 fileAdapter.notifyDataSetChanged()
                 audioAdapter.notifyDataSetChanged()
-                val images = notallyModel.images.value
-                if (images.isNotEmpty() && notallyModel.type == Type.NOTE) {
-                    val spans = withContext(Dispatchers.IO) { images.map { notallyModel.loadInlineImageSpan(it) } }
-                    if (notallyModel.originalNote?.uuid == uuid && images == notallyModel.images.value) {
+                if (notallyModel.type == Type.NOTE) {
+                    val pending = binding.EnterBody.editableText.inlineImageReferences().filter { it.image == null }
+                    if (pending.isEmpty()) return@launch
+                    val spans = notallyModel.loadInlineImages(pending)
+                    if (!isFinishing && notallyModel.originalNote?.uuid == uuid) {
                         binding.EnterBody.editableText.attachDownloadedImages(spans)
+                        notallyModel.body.attachDownloadedImages(spans)
                     }
                 }
             } finally {
@@ -1379,17 +1374,6 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         const val EXTRA_FOLDER_FROM = "memox.intent.extra.FOLDER_FROM"
         const val EXTRA_FOLDER_TO = "memox.intent.extra.FOLDER_TO"
         const val EXTRA_INITIAL_SEARCH_QUERY = "memox.intent.extra.INITIAL_SEARCH_QUERY"
-    }
-}
-
-internal fun Editable.attachDownloadedImages(spans: List<InlineImageSpan?>) {
-    var index = 0
-    for (position in indices) {
-        if (this[position] != IMAGE_PLACEHOLDER) continue
-        val span = spans.getOrNull(index++) ?: continue
-        if (getSpans(position, position + 1, InlineImageSpan::class.java).isEmpty()) {
-            setSpan(span, position, position + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
     }
 }
 
