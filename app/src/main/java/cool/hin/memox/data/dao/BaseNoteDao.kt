@@ -17,6 +17,7 @@ import cool.hin.memox.data.model.Folder
 import cool.hin.memox.data.model.FolderIdInBaseNote
 import cool.hin.memox.data.model.LabelsInBaseNote
 import cool.hin.memox.data.model.ListItem
+import cool.hin.memox.data.model.NoteProtection
 import cool.hin.memox.data.model.Reminder
 import cool.hin.memox.data.model.newNoteUuid
 import cool.hin.memox.data.model.Type
@@ -28,6 +29,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 data class NoteIdReminder(val id: Long, val reminders: List<Reminder>)
+
+data class NoteImages(val id: Long, val images: List<FileAttachment>, val protection: NoteProtection)
 
 data class NoteReminder(
     val id: Long,
@@ -138,11 +141,9 @@ interface BaseNoteDao {
     @Query("SELECT * FROM BaseNote WHERE folder = 'NOTES' ORDER BY pinned DESC, timestamp DESC")
     suspend fun getAllNotes(): List<BaseNote>
 
-    /** 同步专用：返回所有文件夹（含回收站 DELETED、归档等）的笔记。
-     *  不能用 getAllNotes()（仅 NOTES），否则回收站笔记不参与本地侧，
-     *  会被误判为"仅远程存在"而下载回首页。 */
-    @Query("SELECT * FROM BaseNote ORDER BY pinned DESC, timestamp DESC")
-    suspend fun getAllNotesIncludingDeleted(): List<BaseNote>
+    // Shared images may also be referenced by archived or trashed notes.
+    @Query("SELECT id, images, protection FROM BaseNote WHERE images != '[]'")
+    suspend fun getNoteImages(): List<NoteImages>
 
     @Query(
         "SELECT * FROM BaseNote WHERE folder = 'NOTES' AND isPinnedToStatus = 1 ORDER BY timestamp DESC"
@@ -263,12 +264,7 @@ interface BaseNoteDao {
     @Query("UPDATE BaseNote SET images = :images WHERE id = :id")
     suspend fun updateImages(id: Long, images: List<FileAttachment>)
 
-    /**
-     * 同时更新附件列表与修改时间。批量压缩存量图片时必须走这个重载：附件字节确实变了，
-     * 只有 bump `modifiedTimestamp` 才能保证下一次同步把新图上传（同步按 modifiedTimestamp
-     * 比大小决定上传/下载方向），否则远端若时间戳更新，本地压缩结果会被远端旧版覆盖。
-     */
-    @Query("UPDATE BaseNote SET images = :images, modifiedTimestamp = :timestamp WHERE id = :id")
+    @Query("UPDATE BaseNote SET images = :images, modifiedTimestamp = :timestamp, version = version + 1 WHERE id = :id")
     suspend fun updateImages(id: Long, images: List<FileAttachment>, timestamp: Long)
 
     @Query("UPDATE BaseNote SET files = :files WHERE id = :id")

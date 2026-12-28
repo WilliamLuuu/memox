@@ -117,9 +117,11 @@ internal class SyncAttachments(
                 throw IOException("Incomplete encrypted attachment")
             }
             if (remote != null) {
-                if (remote.size != file.length()) throw SyncConflict()
-                if (changed && !store.readListed(ref.directory, remote).bytes.contentEquals(file.readBytes())) {
-                    throw SyncConflict()
+                if (remote.size >= 0 && remote.size != file.length()) throw SyncConflict()
+                // WebDAV may omit getcontentlength. Verify the listed revision before reusing it.
+                if (remote.size < 0 || changed) {
+                    val bytes = store.readListed(ref.directory, remote).bytes
+                    if (bytes.size.toLong() != file.length() || !bytes.contentEquals(file.readBytes())) throw SyncConflict()
                 }
                 continue
             }

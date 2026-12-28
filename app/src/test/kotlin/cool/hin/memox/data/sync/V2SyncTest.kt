@@ -2,6 +2,7 @@ package cool.hin.memox.data.sync
 
 import android.app.Application
 import android.content.ContextWrapper
+import android.graphics.Bitmap
 import java.io.File
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -19,6 +20,8 @@ import cool.hin.memox.data.sync.webdav.WebDavClient
 import cool.hin.memox.data.model.Type
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.utils.getCurrentFilesDirectory
+import cool.hin.memox.utils.getCurrentImagesDirectory
+import cool.hin.memox.utils.compressNoteImages
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -32,6 +35,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -126,6 +130,97 @@ class V2SyncTest {
         file.delete()
         sync(SyncMode.DOWNLOAD)
         assertArrayEquals(byteArrayOf(1, 2, 3), file.readBytes())
+    }
+
+    @Test fun unknownAttachmentSizeChecksBytesWithoutOverwritingTheServer() = runBlocking {
+        val name = "unknown.bin"
+        val attachment = "memoX/v2/attachments/files/$name"
+        val note = local(1).copy(files = listOf(FileAttachment(name, name, "application/octet-stream")))
+        app.getCurrentFilesDirectory().resolve(name).writeText("same")
+        val id = notes.insert(note)
+        store.seed(attachment, "same")
+        store.unknownSize = attachment
+        sync()
+        assertEquals(listOf(attachment), store.gets)
+        assertEquals(listOf(path(1)), store.puts)
+
+        store.resetCounts()
+        store.seed(attachment, "diff")
+        notes.insert(note.copy(id = id, version = 2, body = "changed"))
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertTrue(attachment in store.gets)
+        assertTrue(store.puts.isEmpty())
+        assertEquals("diff", store.files.getValue(attachment).bytes.decodeToString())
+        store.resetCounts()
+        store.unknownSize = null
+        store.seed(attachment, "larger")
+        assertTrue(runCatching { sync() }.exceptionOrNull() is SyncConflict)
+        assertFalse(attachment in store.gets)
+        assertTrue(store.puts.isEmpty())
+    }
+
+    private fun largePhoto(): File {
+        val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
+        val random = java.util.Random(42)
+        val pixels = IntArray(192 * 192) { random.nextInt() or 0xff000000.toInt() }
+        bitmap.setPixels(pixels, 0, 192, 0, 0, 192, 192)
+        return app.getCurrentImagesDirectory().resolve("photo.jpg").apply {
+            outputStream().use { stream ->
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 100, stream))
+                stream.write(ByteArray(1024 * 1024))
+            }
+            bitmap.recycle()
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun sameFormatCompressionPublishesANewSharedImageBeforeRetiringTheOldOne() = runBlocking {
+        val photo = largePhoto()
+        val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
+        notes.insert(local(1).copy(images = listOf(image, image)))
+        notes.insert(local(2).copy(folder = Folder.DELETED, images = listOf(image.copy(originalName = "other.jpg"))))
+        sync()
+        store.resetCounts()
+        assertEquals(1, db.compressNoteImages(photo.parentFile!!))
+        val row = notes.getByUuid(uuid(1))!!
+        val compressed = row.images.first()
+        assertNotEquals(photo.name, compressed.localName)
+        assertEquals("image/jpeg", compressed.mimeType)
+        assertEquals(listOf(compressed, compressed), row.images)
+        assertEquals(listOf(compressed.copy(originalName = "other.jpg")), notes.getByUuid(uuid(2))!!.images)
+        assertEquals(2L, row.version)
+        val uploaded = "memoX/v2/attachments/images/${compressed.localName}"
+        val bytes = photo.resolveSibling(compressed.localName).readBytes()
+        assertFalse("Original JPEG is still present after commit", photo.exists())
+        sync()
+        assertEquals(uploaded, store.puts.first())
+        assertEquals(1, store.puts.count { it == uploaded })
+        assertArrayEquals(bytes, store.files.getValue(uploaded).bytes)
+        assertFalse("memoX/v2/attachments/images/photo.jpg" in store.files)
+        for (i in 1..2) {
+            val published = V2NoteCodec.decode(store.files.getValue(path(i)).bytes, uuid(i))
+            assertEquals(notes.getByUuid(uuid(i))!!.images, published.images)
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun cancelledCompressionKeepsOriginalAndDoesNotRewriteProtectedNotes() = runBlocking {
+        val photo = largePhoto()
+        val bytes = photo.readBytes()
+        val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
+        notes.insert(local(1).copy(protection = NoteProtection.ENCRYPTED, locked = true, images = listOf(image)))
+        assertEquals(0, db.compressNoteImages(photo.parentFile!!))
+        notes.insert(local(2).copy(images = listOf(image)))
+        val error = runCatching {
+            db.compressNoteImages(photo.parentFile!!) { done, _ -> if (done == 1) throw IOException("interrupted") }
+        }.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertArrayEquals(bytes, photo.readBytes())
+        assertEquals(listOf(photo.name), photo.parentFile!!.list()!!.toList())
+        assertEquals(listOf(image), notes.getByUuid(uuid(2))!!.images)
+        assertEquals(1, db.compressNoteImages(photo.parentFile!!))
+        assertEquals(listOf(image), notes.getByUuid(uuid(1))!!.images)
+        assertArrayEquals(bytes, photo.readBytes())
     }
 
     @Test fun deletionIsAcknowledgedOnlyAfterSuccessfulPublicationAndNotResent() = runBlocking {
@@ -801,6 +896,7 @@ class V2SyncTest {
         var offline = false
         var failDelete = false
         var beforeAttachmentList: (() -> Unit)? = null
+        var unknownSize: String? = null
         var failPath: String? = null
         var beforePut: (() -> Unit)? = null
         var beforeFinish: (() -> Unit)? = null
@@ -822,7 +918,7 @@ class V2SyncTest {
             lists.add(path)
             if (path.startsWith("memoX/v2/attachments/")) beforeAttachmentList?.invoke()
             return files.filterKeys { it.substringBeforeLast('/') == path }.map { (key, data) ->
-                RemoteFile(key.substringAfterLast('/'), data.bytes.size.toLong(), data.etag)
+                RemoteFile(key.substringAfterLast('/'), if (key == unknownSize) -1L else data.bytes.size.toLong(), data.etag)
             }
         }
         override fun read(path: String): RemoteData? {
