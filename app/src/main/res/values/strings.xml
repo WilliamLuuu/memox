@@ -544,7 +544,7 @@
 
     <!-- 压缩已有图片（一次性批量） -->
     <string name="compress_existing_images_title">Compress existing images</string>
-    <string name="compress_existing_images_message">Turn this on to compress eligible local images over 1 MB once. Encrypted notes are skipped. Images in use by an editor, draft, selection or pending undo are skipped too. To retry, save your drafts, close the editors, clear the selection and wait for the undo message to disappear. Then turn this off and on again. Changes sync automatically if enabled.</string>
+    <string name="compress_existing_images_message">Turn this on to compress eligible local images over 1 MB once. Encrypted notes are skipped. Images in use by an editor, draft, selection or pending undo are skipped too. To retry, save your drafts, close the editors, clear the selection and wait for the undo message to disappear. Then turn this off and on again. Changes sync after compression only if automatic sync is enabled.</string>
     <string name="compress_existing_confirm">Compression replaces the original images and may reduce quality. Continue?</string>
     <string name="compress_existing_progress">Compressing images %1$d/%2$d</string>
     <string name="compress_existing_done">Images compressed: %1$d</string>
