@@ -3,48 +3,43 @@ package cool.hin.memox.data.note
 import cool.hin.memox.data.model.FileAttachment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Images removed from the current text can still be restored by undo. Hold their names until
- * the editor closes and its last outstanding database write finishes. */
+/** Undo can bring back any previously displayed image. Keep the reservation through queued saves. */
 internal class EditorImages : AutoCloseable {
-    private val names = mutableSetOf<String>()
+    private val held = ImageReferences()
+    private val writes = Mutex()
     private var writers = 0
     private var closed = false
 
-    companion object {
-        private val active = mutableSetOf<EditorImages>()
-
-        fun snapshot(): MutableSet<String> = synchronized(active) { active.flatMapTo(mutableSetOf()) { it.names } }
-    }
-
-    fun remember(images: List<FileAttachment>): Unit = synchronized(active) {
+    @Synchronized
+    fun remember(images: List<FileAttachment>) {
         if (closed) throw CancellationException("Editor closed")
-        if (images.isNotEmpty()) {
-            images.mapTo(names) { it.localName }
-            active.add(this)
-        }
+        held.add(images)
     }
 
     suspend fun <T> write(images: List<FileAttachment>, block: suspend () -> T): T {
-        synchronized(active) {
+        synchronized(this) {
             remember(images)
             writers++
         }
         try {
-            return withContext(Dispatchers.IO) { block() }
+            // Queue before dispatching to IO. Both incremental and full saves read the latest
+            // editor state inside the lock, even after waiting behind an older save.
+            return writes.withLock { withContext(Dispatchers.IO) { block() } }
         } finally {
-            synchronized(active) {
+            synchronized(this) {
                 writers--
-                if (closed && writers == 0) active.remove(this)
+                if (closed && writers == 0) held.close()
             }
         }
     }
 
+    @Synchronized
     override fun close() {
-        synchronized(active) {
-            closed = true
-            if (writers == 0) active.remove(this)
-        }
+        closed = true
+        if (writers == 0) held.close()
     }
 }

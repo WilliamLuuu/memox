@@ -28,6 +28,7 @@ import cool.hin.memox.data.sync.webdav.WebDavClient
 import cool.hin.memox.data.model.Type
 import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
 import cool.hin.memox.presentation.view.misc.NotNullLiveData
+import cool.hin.memox.presentation.viewmodel.BaseNoteModel
 import cool.hin.memox.presentation.viewmodel.MemoXModel
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.utils.getCurrentFilesDirectory
@@ -36,6 +37,9 @@ import cool.hin.memox.utils.compressNoteImages
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -320,6 +324,82 @@ class V2SyncTest {
         assertTrue(photo.isFile)
         assertEquals(1, db.compressNoteImages(app))
         assertTrue(photo.resolveSibling(notes.get(id)!!.images.single().localName).isFile)
+    }
+
+    @Test fun queuedImageChangesReadTheLatestUndoStateAfterThePreviousWrite() = runBlocking {
+        val images = listOf(FileAttachment("restored.jpg", "original.jpg", "image/jpeg"))
+        val id = notes.insert(local(1).copy(images = images))
+        val session = EditorImages()
+        val release = CompletableDeferred<Unit>()
+        var current = emptyList<FileAttachment>()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            session.write(current) {
+                release.await()
+                notes.updateImages(id, emptyList())
+            }
+        }
+        val queued = launch(start = CoroutineStart.UNDISPATCHED) {
+            session.write(current) { notes.updateImages(id, current) }
+        }
+        current = images
+        session.remember(images)
+        session.close()
+        release.complete(Unit)
+        first.join()
+        queued.join()
+        assertEquals(images, notes.get(id)!!.images)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun selectionAndUndoKeepSharedImagesUntilRestorationCommits() = runBlocking {
+        val photo = largePhoto()
+        val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
+        val id = notes.insert(local(1).copy(folder = Folder.DELETED, images = listOf(image)))
+        notes.insert(local(2).copy(images = listOf(image)))
+        ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", NotNullLiveData(db))
+        val owner = ViewModelStore()
+        val prefs = MemoXPreferences.getInstance(app)
+        prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = true, autoSync = false)
+        try {
+            val model = ViewModelProvider(owner, ViewModelProvider.AndroidViewModelFactory(app))[BaseNoteModel::class.java]
+            val selected = notes.get(id)!!
+            assertEquals(0, db.compressNoteImages(app) { done, _ ->
+                if (done == 1) model.actionMode.add(id, selected)
+            })
+            assertTrue(photo.isFile)
+            val syncStarted = CompletableDeferred<Boolean>()
+            model.deleteSelectedBaseNotes { count ->
+                assertEquals(1, count)
+                assertNull(notes.get(id))
+                assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    V2SyncService.withStableDeletions { syncStarted.complete(tombstones.get(uuid(1)) == null) }
+                }
+                assertEquals(0, V2SyncService.withWriter { db.compressNoteImages(app) })
+                assertFalse(syncStarted.isCompleted)
+                true
+            }
+            assertTrue(syncStarted.await())
+            assertEquals(listOf(image), notes.get(id)!!.images)
+            assertTrue(photo.isFile)
+            assertEquals(1, db.compressNoteImages(app))
+            val compressed = notes.get(id)!!.images.single()
+            assertNotEquals(image.localName, compressed.localName)
+            // Simulate tapping a still-visible card before Room has delivered its replacement.
+            model.actionMode.add(listOf(selected))
+            model.deleteSelectedBaseNotes { true }
+            assertEquals(compressed, notes.get(id)!!.images.single())
+            model.actionMode.add(id, notes.get(id)!!)
+            model.deleteSelectedBaseNotes { false }
+            assertNull(notes.get(id))
+            assertTrue(tombstones.get(uuid(1))!!.pendingRemote)
+            assertEquals(compressed, notes.getByUuid(uuid(2))!!.images.single())
+            assertTrue(photo.resolveSibling(compressed.localName).isFile)
+        } finally {
+            prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = false, autoSync = false)
+            owner.clear()
+            ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
+        }
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)

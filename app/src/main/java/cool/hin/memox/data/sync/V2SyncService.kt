@@ -6,7 +6,6 @@ import androidx.room.withTransaction
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.model.BaseNote
-import cool.hin.memox.data.model.NoteTombstone
 import cool.hin.memox.data.sync.github.GitHubClient
 import cool.hin.memox.data.sync.onedrive.OneDriveAuthHelper
 import cool.hin.memox.data.sync.onedrive.OneDriveStore
@@ -36,6 +35,14 @@ internal class V2SyncService(
 
     companion object {
         private val writer = Mutex()
+        private val deletions = Mutex()
+
+        // A remote deletion cannot be retracted by a Snackbar undo, especially for sealed notes.
+        // Acquire this before the writer. Compression and local editing can continue during undo.
+        suspend fun <T> withStableDeletions(block: suspend () -> T): T = deletions.withLock { block() }
+
+        private suspend fun <T> withSyncWriter(block: suspend () -> T): T =
+            withStableDeletions { withWriter(block) }
 
         suspend fun <T> withWriter(block: suspend () -> T): T = withContext(Dispatchers.IO) {
             writer.withLock { block() }
@@ -95,7 +102,7 @@ internal class V2SyncService(
 
     private suspend fun execute(mode: SyncMode): SyncResult = attempt {
         var requested = SyncJournal.target(context)
-        withWriter {
+        withSyncWriter {
             checkTarget(requested)
             val traffic = SyncTraffic()
             val summary = try {
@@ -152,13 +159,6 @@ internal class V2SyncService(
     suspend fun deleteRemoteNotes(notes: Collection<BaseNote>) = withContext(Dispatchers.IO) {
         val db = database
         val now = System.currentTimeMillis()
-        db.withTransaction {
-            for (note in notes) {
-                if (note.uuid.isBlank()) continue
-                db.getTombstoneDao().upsert(
-                    NoteTombstone(note.uuid, now, note.version, protectedContent = note.protection.isEncrypted)
-                )
-            }
-        }
+        db.withTransaction { db.getTombstoneDao().record(notes, now) }
     }
 }

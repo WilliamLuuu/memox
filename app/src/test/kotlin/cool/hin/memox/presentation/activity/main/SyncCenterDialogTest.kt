@@ -28,6 +28,10 @@ import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Compani
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -73,6 +77,42 @@ class SyncCenterDialogTest {
             sentBytes = 123L, receivedBytes = 456L, failure = failure,
         )
         SyncJournal.record(host, SyncJournal.target(host), report, changed = changed)
+    }
+
+    @Test fun trashUndoButtonAndTimeoutGiveDifferentDecisions() = runBlocking {
+        val root = host.findViewById<View>(android.R.id.content)
+        val looper = shadowOf(Looper.getMainLooper())
+        val undo = async(start = CoroutineStart.UNDISPATCHED) { root.offerDeletionUndo(2) }
+        looper.idleFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val button = root.findViewById<View>(com.google.android.material.R.id.snackbar_action)
+        assertTrue(button.isShown)
+        button.performClick()
+        assertTrue(undo.await())
+        looper.idleFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val timeout = async(start = CoroutineStart.UNDISPATCHED) { root.offerDeletionUndo(1) }
+        looper.idleFor(5, java.util.concurrent.TimeUnit.SECONDS)
+        yield()
+        assertTrue(timeout.isCompleted)
+        assertFalse(timeout.await())
+    }
+
+    @Test fun editingPageShowsBatchCompressionOnlyWhenInsertCompressionIsOn() {
+        val initial = prefs.compressImagesOnInsert.value
+        try {
+            val settings = SettingsFragment().apply {
+                arguments = bundleOf(SettingsFragment.EXTRA_SETTINGS_CATEGORY to SettingsFragment.CATEGORY_EDITING)
+            }
+            fragments.beginTransaction().add(android.R.id.content, settings).commitNow()
+            val row = settings.requireView().findViewById<View>(R.id.CompressExistingImages)
+            prefs.compressImagesOnInsert.save(false)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(row.isShown)
+            prefs.compressImagesOnInsert.save(true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(row.isShown)
+        } finally {
+            prefs.compressImagesOnInsert.save(initial)
+        }
     }
 
     @Test

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.NoteTombstone
 
 @Dao
@@ -17,6 +18,13 @@ interface TombstoneDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(tombstone: NoteTombstone)
+
+    suspend fun record(notes: Collection<BaseNote>, deletedAt: Long) {
+        for (note in notes) {
+            if (note.uuid.isBlank()) continue
+            upsert(NoteTombstone(note.uuid, deletedAt, note.version, protectedContent = note.protection.isEncrypted))
+        }
+    }
 
     @Query("UPDATE NoteTombstone SET pendingRemote = 0 WHERE uuid = :uuid")
     suspend fun markRemoteApplied(uuid: String)

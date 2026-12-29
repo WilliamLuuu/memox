@@ -633,8 +633,10 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
 
     private suspend fun updateImages() {
         val noteId = id
-        val snapshot = images.value
-        editorImages.write(snapshot) { baseNoteDao.updateImages(noteId, snapshot) }
+        editorImages.write(images.value) {
+            val current = images.value
+            if (id == noteId) baseNoteDao.updateImages(noteId, current)
+        }
     }
 
     private suspend fun updateFiles() {

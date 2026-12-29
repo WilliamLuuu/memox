@@ -22,6 +22,8 @@ import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
 import cool.hin.memox.data.dao.BaseNoteDao
 import cool.hin.memox.data.dao.CommonDao
+import cool.hin.memox.data.note.ImageReferences
+import cool.hin.memox.data.note.deleteWithUndo
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.data.sync.SyncStatus
 import cool.hin.memox.data.dao.FolderDao
@@ -759,8 +761,19 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun deleteSelectedBaseNotes(): Collection<BaseNote> {
-        return deleteBaseNotes(actionMode.selectedIds.toLongArray())
+    override fun onCleared() {
+        actionMode.close(false)
+        super.onCleared()
+    }
+
+    internal suspend fun deleteSelectedBaseNotes(offerUndo: suspend (Int) -> Boolean) {
+        val selected = actionMode.selectedNotes.mapValues { it.value.uuid }
+        if (selected.isEmpty()) return
+        ImageReferences().use { pending ->
+            pending.replace(actionMode.selectedNotes.values)
+            actionMode.close(true)
+            app.deleteWithUndo(selected, pending, progress, offerUndo)
+        }
     }
 
     fun deleteAll() {
@@ -1053,10 +1066,6 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                 )
             }
         }
-    }
-
-    fun saveNotes(notes: List<BaseNote>) {
-        viewModelScope.launch(Dispatchers.IO) { baseNoteDao.insert(notes) }
     }
 
     companion object {

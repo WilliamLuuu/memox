@@ -3,7 +3,7 @@ package cool.hin.memox.utils
 import android.content.ContextWrapper
 import androidx.room.withTransaction
 import cool.hin.memox.data.MemoXDatabase
-import cool.hin.memox.data.note.EditorImages
+import cool.hin.memox.data.note.ImageReferences
 import cool.hin.memox.data.note.NoteDraftStore
 import java.io.File
 import kotlinx.coroutines.NonCancellable
@@ -19,7 +19,7 @@ internal suspend fun MemoXDatabase.compressNoteImages(
     val dao = getBaseNoteDao()
     val directory = context.getCurrentImagesDirectory()
     val initial = dao.getNoteImages()
-    val editing = EditorImages.snapshot()
+    val editing = ImageReferences.snapshot()
     NoteDraftStore.retainImages(context, initial, editing)
     val candidates = linkedMapOf<String, String>()
     for (note in initial) {
@@ -51,7 +51,7 @@ internal suspend fun MemoXDatabase.compressNoteImages(
                 // An editor may have opened during encoding. Its first read is also a Room
                 // transaction, so it either protects the old names or loads the committed ones.
                 val rows = dao.getNoteImages()
-                val busy = EditorImages.snapshot()
+                val busy = ImageReferences.snapshot()
                 NoteDraftStore.retainImages(context, rows, busy)
                 val now = System.currentTimeMillis()
                 for (note in rows) {

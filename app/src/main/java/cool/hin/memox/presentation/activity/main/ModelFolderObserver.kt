@@ -3,6 +3,7 @@ package cool.hin.memox.presentation.activity.main
 import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
+import android.view.View
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
@@ -27,12 +28,25 @@ import cool.hin.memox.presentation.view.misc.tristatecheckbox.TriStateCheckBox
 import cool.hin.memox.presentation.view.misc.tristatecheckbox.setMultiChoiceTriStateItems
 import cool.hin.memox.presentation.viewmodel.BaseNoteModel
 import cool.hin.memox.presentation.viewmodel.ExportMimeType
-import cool.hin.memox.utils.deleteAttachments
 import cool.hin.memox.utils.shareNote
 import cool.hin.memox.utils.showColorSelectDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+
+internal suspend fun View.offerDeletionUndo(count: Int): Boolean = suspendCancellableCoroutine { result ->
+    val bar = Snackbar.make(this, getQuantityString(R.plurals.deleted_selected_notes, count), Snackbar.LENGTH_SHORT)
+    bar.setAction(R.string.undo) { if (result.isActive) result.resume(true) }
+    bar.addCallback(object : Snackbar.Callback() {
+        override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+            if (result.isActive) result.resume(false)
+        }
+    })
+    result.invokeOnCancellation { bar.dismiss() }
+    bar.show()
+}
 
 class ModelFolderObserver(
     private val activity: MainActivity,
@@ -290,36 +304,10 @@ class ModelFolderObserver(
         MaterialAlertDialogBuilder(activity)
             .setMessage(R.string.delete_selected_notes)
             .setPositiveButton(R.string.delete) { _, _ ->
-                val removedNotes = baseModel.actionMode.selectedNotes.values.toList()
                 activity.lifecycleScope.launch {
-                    val deletedNotes = baseModel.deleteSelectedBaseNotes()
-                    Snackbar.make(
-                            activity.findViewById(R.id.RelativeLayout),
-                            activity.getQuantityString(
-                                R.plurals.deleted_selected_notes,
-                                removedNotes.size,
-                            ),
-                            Snackbar.LENGTH_SHORT,
-                        )
-                        .apply {
-                            setAction(R.string.undo) { baseModel.saveNotes(removedNotes) }
-                            addCallback(
-                                object : Snackbar.Callback() {
-                                    override fun onDismissed(
-                                        transientBottomBar: Snackbar?,
-                                        event: Int,
-                                    ) {
-                                        if (event != DISMISS_EVENT_ACTION) {
-                                            activity.deleteAttachments(
-                                                deletedNotes,
-                                                baseModel.progress,
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        .show()
+                    baseModel.deleteSelectedBaseNotes { count ->
+                        activity.findViewById<View>(R.id.RelativeLayout).offerDeletionUndo(count)
+                    }
                 }
             }
             .setCancelButton()
