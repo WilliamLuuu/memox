@@ -11,6 +11,7 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.google.android.material.snackbar.Snackbar
 import cool.hin.memox.R
 import cool.hin.memox.data.sync.SyncFailure
 import cool.hin.memox.data.sync.SyncJournal
@@ -94,6 +95,27 @@ class SyncCenterDialogTest {
         yield()
         assertTrue(timeout.isCompleted)
         assertFalse(timeout.await())
+    }
+
+    @Test fun replacingAQueuedUndoWithoutShowingItStillEndsTheDeletion() = runBlocking {
+        val root = host.findViewById<View>(android.R.id.content)
+        val looper = shadowOf(Looper.getMainLooper())
+        Snackbar.make(root, "first", Snackbar.LENGTH_INDEFINITE).show()
+        looper.idleFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val undo = async(start = CoroutineStart.UNDISPATCHED) { root.offerDeletionUndo(1) }
+        // A third show() replaces the pending bar before the first dismissal is dispatched.
+        val replacement = Snackbar.make(root, "replacement", Snackbar.LENGTH_INDEFINITE)
+        replacement.show()
+        try {
+            looper.idleFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            yield()
+            assertTrue(replacement.isShown)
+            assertTrue(undo.isCompleted)
+            assertFalse(undo.await())
+        } finally {
+            replacement.dismiss()
+            undo.cancel()
+        }
     }
 
     @Test fun editingPageShowsBatchCompressionOnlyWhenInsertCompressionIsOn() {

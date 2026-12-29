@@ -1,5 +1,7 @@
 package cool.hin.memox.presentation.activity.main
 
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
@@ -38,14 +40,33 @@ import kotlin.coroutines.resume
 
 internal suspend fun View.offerDeletionUndo(count: Int): Boolean = suspendCancellableCoroutine { result ->
     val bar = Snackbar.make(this, getQuantityString(R.plurals.deleted_selected_notes, count), Snackbar.LENGTH_SHORT)
-    bar.setAction(R.string.undo) { if (result.isActive) result.resume(true) }
-    bar.addCallback(object : Snackbar.Callback() {
-        override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
-            if (result.isActive) result.resume(false)
+    // Material can replace a queued bar without ever calling onDismissed. Use the main
+    // looper independently of the view so even a detached host releases the deletion lock.
+    val handler = Handler(Looper.getMainLooper())
+    val expiry = Runnable {
+        if (result.isActive) {
+            result.resume(false)
+            bar.dismiss()
         }
+    }
+    fun finish(undo: Boolean) {
+        handler.removeCallbacks(expiry)
+        if (result.isActive) result.resume(undo)
+    }
+    bar.setAction(R.string.undo) { finish(true) }
+    bar.addCallback(object : Snackbar.Callback() {
+        override fun onDismissed(transientBottomBar: Snackbar?, event: Int) = finish(false)
     })
-    result.invokeOnCancellation { bar.dismiss() }
+    // getDuration includes accessibility recommendations once the action is set. Older
+    // Android versions return INDEFINITE for touch exploration. Allow a minute in that case.
+    val duration = bar.duration
+    val deadline = if (duration == Snackbar.LENGTH_INDEFINITE) 60_000L else maxOf(5_000L, duration + 3_000L)
+    handler.postDelayed(expiry, deadline)
     bar.show()
+    result.invokeOnCancellation {
+        handler.removeCallbacks(expiry)
+        bar.dismiss()
+    }
 }
 
 class ModelFolderObserver(

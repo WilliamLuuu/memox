@@ -14,6 +14,8 @@ import cool.hin.memox.utils.cancelPinAndReminders
 import cool.hin.memox.utils.deleteAttachments
 import cool.hin.memox.utils.pinAndScheduleReminders
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Never restore a recycler snapshot. The image list can change before the card is rebound. */
@@ -30,25 +32,29 @@ internal suspend fun Application.deleteWithUndo(
     try {
         V2SyncService.withWriter {
             val db = MemoXDatabase.getDatabase(this, false).value
-            removed = db.withTransaction {
-                val dao = db.getBaseNoteDao()
-                val rows = dao.getByIds(ids).filter { selected[it.id] == it.uuid }
-                pending.replace(rows)
-                if (rows.isNotEmpty()) {
-                    if (SyncJournal.active(this) != PROVIDER_NONE) {
-                        val now = System.currentTimeMillis()
-                        db.getTombstoneDao().record(rows, now)
-                        deletedAt = now
+            currentCoroutineContext().ensureActive()
+            // Once Room commits, the caller must receive the rows even if the activity closes
+            // during dispatch back from the transaction executor. Rollback leaves removed empty.
+            withContext(NonCancellable) {
+                removed = db.withTransaction {
+                    val dao = db.getBaseNoteDao()
+                    val rows = dao.getByIds(ids).filter { selected[it.id] == it.uuid }
+                    pending.replace(rows)
+                    if (rows.isNotEmpty()) {
+                        if (SyncJournal.active(this@deleteWithUndo) != PROVIDER_NONE) {
+                            val now = System.currentTimeMillis()
+                            db.getTombstoneDao().record(rows, now)
+                            deletedAt = now
+                        }
+                        dao.delete(rows.map { it.id }.toLongArray())
                     }
-                    dao.delete(rows.map { it.id }.toLongArray())
+                    rows
                 }
-                rows
+                cancelPinAndReminders(removed)
             }
         }
-        if (removed.isNotEmpty()) {
-            cancelPinAndReminders(removed)
-            undo = offerUndo(removed.size)
-        }
+        currentCoroutineContext().ensureActive()
+        if (removed.isNotEmpty()) undo = offerUndo(removed.size)
     } finally {
         // A dismissed activity ends the undo window too. Do not hold a Room transaction or
         // the attachment writer while waiting for the Snackbar.

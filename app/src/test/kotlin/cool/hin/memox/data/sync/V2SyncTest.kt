@@ -1,6 +1,7 @@
 package cool.hin.memox.data.sync
 
 import android.app.Application
+import android.app.NotificationManager
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.os.Looper
@@ -34,11 +35,13 @@ import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.utils.getCurrentFilesDirectory
 import cool.hin.memox.utils.getCurrentImagesDirectory
 import cool.hin.memox.utils.compressNoteImages
+import cool.hin.memox.utils.PinnedNotificationManager
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -398,6 +401,78 @@ class V2SyncTest {
         } finally {
             prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = false, autoSync = false)
             owner.clear()
+            ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
+        }
+    }
+
+    @Test fun cancellationAtCommitStillRetiresTheFileAndPinnedNotification() = runBlocking {
+        lateinit var deletion: Job
+        var depth = 0
+        var deleting = false
+        val interrupted = Room.inMemoryDatabaseBuilder(app, MemoXDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryCallback({ sql, _ ->
+                when {
+                    sql.startsWith("BEGIN ") -> depth++
+                    sql.startsWith("DELETE FROM BaseNote ") -> deleting = true
+                    sql == "END TRANSACTION" -> {
+                        depth--
+                        if (deleting && depth == 0) deletion.cancel()
+                    }
+                }
+            }, { it.run() }).build()
+        val prefs = MemoXPreferences.getInstance(app)
+        val notifications = app.getSystemService(NotificationManager::class.java)!!
+        ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", NotNullLiveData(interrupted))
+        try {
+            prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = true, autoSync = false)
+            val dao = interrupted.getBaseNoteDao()
+            val file = app.getCurrentImagesDirectory().resolve("cancel.jpg").apply { writeText("bytes") }
+            val id = dao.insert(local(1).copy(folder = Folder.ARCHIVED, isPinnedToStatus = true,
+                images = listOf(FileAttachment(file.name, file.name, "image/jpeg"))))
+            val row = dao.get(id)!!
+            PinnedNotificationManager.notify(app, row)
+            assertTrue(notifications.activeNotifications.any { it.id == id.toInt() })
+            val model = BaseNoteModel(app)
+            model.actionMode.add(id, row)
+            deletion = launch(start = CoroutineStart.LAZY) {
+                model.deleteSelectedBaseNotes { error("Destroyed activity cannot show undo") }
+            }
+            deletion.join()
+            assertTrue(deletion.isCancelled)
+            assertNull(dao.get(id))
+            assertTrue(interrupted.getTombstoneDao().get(row.uuid)!!.pendingRemote)
+            assertFalse(file.exists())
+            assertFalse(notifications.activeNotifications.any { it.id == id.toInt() })
+        } finally {
+            prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = false, autoSync = false)
+            ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
+            interrupted.close()
+        }
+    }
+
+    @Test fun failedTrashDeletionKeepsTheNoteFileAndPinAndRollsBackItsTombstone() = runBlocking {
+        val prefs = MemoXPreferences.getInstance(app)
+        ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", NotNullLiveData(db))
+        try {
+            prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = true, autoSync = false)
+            val file = app.getCurrentImagesDirectory().resolve("rollback.jpg").apply { writeText("keep") }
+            val id = notes.insert(local(1).copy(folder = Folder.DELETED, isPinnedToStatus = true,
+                images = listOf(FileAttachment(file.name, file.name, "image/jpeg"))))
+            val row = notes.get(id)!!
+            PinnedNotificationManager.notify(app, row)
+            val model = BaseNoteModel(app)
+            model.actionMode.add(id, row)
+            db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_delete BEFORE DELETE ON BaseNote
+                BEGIN SELECT RAISE(ABORT, 'rejected'); END""")
+            val failure = runCatching { model.deleteSelectedBaseNotes { error("Unexpected undo") } }.exceptionOrNull()
+            assertTrue(failure is android.database.sqlite.SQLiteException)
+            assertEquals(row, notes.get(id))
+            assertNull(tombstones.get(row.uuid))
+            assertEquals("keep", file.readText())
+            assertTrue(app.getSystemService(NotificationManager::class.java)!!.activeNotifications.any { it.id == id.toInt() })
+        } finally {
+            prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = false, autoSync = false)
             ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
         }
     }
