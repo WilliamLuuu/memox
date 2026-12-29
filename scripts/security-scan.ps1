@@ -16,10 +16,12 @@ try {
     $results = 'app/build/test-results/testDebugUnitTest'
     $suites = 'AgentApiSyncSecurityTest', 'AgentApiHttpTest'
     $report = Join-Path $PWD 'app/build/agent-api-security.sarif'
-    foreach ($name in $suites) {
-        [IO.File]::Delete((Join-Path $PWD "$results/TEST-$package.$name.xml"))
+    if (Test-Path -LiteralPath $results -PathType Container) {
+        foreach ($name in $suites) {
+            [IO.File]::Delete((Join-Path $PWD "$results/TEST-$package.$name.xml"))
+        }
     }
-    [IO.File]::Delete($report)
+    if (Test-Path -LiteralPath $report -PathType Leaf) { Remove-Item -LiteralPath $report }
     $gradleArgs = @(':app:testDebugUnitTest', '--rerun', '--tests', "$package.AgentApi*Test")
     if ($Offline) { $gradleArgs += '--offline' }
     & $wrapper @gradleArgs
