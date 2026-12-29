@@ -8,13 +8,15 @@ import android.os.Looper
 import android.text.Editable
 import android.text.Spanned
 import android.text.TextPaint
+import android.text.style.BackgroundColorSpan
 import android.text.style.CharacterStyle
 import android.text.style.ForegroundColorSpan
 import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.ReplacementSpan
+import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
-import android.text.style.URLSpan
+import android.text.style.TypefaceSpan
 import android.widget.EditText
 
 /**
@@ -66,8 +68,8 @@ class MarkdownLiveStyler(
         clearSpans()
         if (text.isEmpty()) return
 
-        val selectionStart = editText.selectionStart.coerceAtLeast(0)
-        val selectionEnd = editText.selectionEnd.coerceAtLeast(selectionStart)
+        val selectionStart = minOf(editText.selectionStart, editText.selectionEnd).coerceAtLeast(0)
+        val selectionEnd = maxOf(editText.selectionStart, editText.selectionEnd).coerceAtLeast(0)
 
         var lineStart = 0
         var inFence = false
@@ -90,18 +92,8 @@ class MarkdownLiveStyler(
                 inFence -> {
                     orderedListNumber = null
                     if (!isCurrentLine) {
-                        text.setSpan(
-                            MdInline(line, mono = true),
-                            lineStart,
-                            lineEnd,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                        text.setSpan(
-                            MdCodeBackground(surfaceVariantColor),
-                            lineStart,
-                            lineEnd,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
+                        style(text, lineStart, lineEnd, MdMono())
+                        style(text, lineStart, lineEnd, MdCodeBackground(surfaceVariantColor))
                     }
                 }
 
@@ -253,76 +245,36 @@ class MarkdownLiveStyler(
 
     private fun applyInline(text: Editable, start: Int, end: Int) {
         if (end <= start) return
-        val occupied = BooleanArray(end - start)
+        val source = text.substring(start, end)
+        val occupied = BooleanArray(source.length)
 
-        fun mark(
-            range: IntRange,
-            markerSpan: CharacterStyle,
-            contentRange: IntRange? = null,
-            contentSpan: CharacterStyle? = null,
-        ) {
-            if (range.first < start || range.last >= end) return
-            val local = range.first - start..range.last - start
-            if (local.any { occupied[it] }) return
-            local.forEach { occupied[it] = true }
-            if (contentRange != null && contentSpan != null) {
-                if (contentRange.first > range.first) {
-                    text.setSpan(
-                        markerSpan,
-                        range.first,
-                        contentRange.first,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                    )
+        // ReplacementSpan makes its whole range a single cursor stop. Hide only syntax and
+        // leave the visible text to Android for hit testing, selection and line wrapping.
+        fun mark(pattern: Regex, newStyle: () -> CharacterStyle) {
+            for (match in pattern.findAll(source)) {
+                if (match.range.any { occupied[it] }) continue
+                match.range.forEach { occupied[it] = true }
+                val content = match.groups[1]!!.range
+                val first = start + match.range.first
+                val endExclusive = start + match.range.last + 1
+                if (content.isEmpty()) {
+                    style(text, first, endExclusive, MdReplacement("🖼"))
+                    continue
                 }
-                if (contentRange.last < range.last) {
-                    text.setSpan(
-                        markerSpan,
-                        contentRange.last + 1,
-                        range.last + 1,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                    )
-                }
-                text.setSpan(
-                    contentSpan,
-                    contentRange.first,
-                    contentRange.last + 1,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-            } else {
-                text.setSpan(markerSpan, range.first, range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                val contentStart = start + content.first
+                val contentEnd = start + content.last + 1
+                hide(text, first, contentStart)
+                style(text, contentStart, contentEnd, newStyle())
+                hide(text, contentEnd, endExclusive)
             }
         }
 
-        CODE.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val content = (start + match.groups[1]!!.range.first)..(start + match.groups[1]!!.range.last)
-            mark(range, MdInline(text.subSequence(content.first, content.last + 1).toString(), mono = true))
-        }
-        IMAGE.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val alt = match.groups[1]!!.value.ifBlank { "🖼" }
-            mark(range, MdReplacement(alt))
-        }
-        LINK.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val content = (start + match.groups[1]!!.range.first)..(start + match.groups[1]!!.range.last)
-            mark(range, MdInline(text.subSequence(content.first, content.last + 1).toString(), color = primaryColor))
-        }
-        BOLD.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val content = (start + match.groups[1]!!.range.first)..(start + match.groups[1]!!.range.last)
-            mark(range, MdInline(text.subSequence(content.first, content.last + 1).toString(), style = Typeface.BOLD))
-        }
-        ITALIC.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val content = (start + match.groups[1]!!.range.first)..(start + match.groups[1]!!.range.last)
-            mark(range, MdInline(text.subSequence(content.first, content.last + 1).toString(), style = Typeface.ITALIC))
-        }
-        STRIKE.findAll(text.subSequence(start, end)).forEach { match ->
-            val range = (start + match.range.first)..(start + match.range.last)
-            val content = (start + match.groups[1]!!.range.first)..(start + match.groups[1]!!.range.last)
-            mark(range, MdInline(text.subSequence(content.first, content.last + 1).toString(), strike = true))
-        }
+        mark(CODE) { MdMono() }
+        mark(IMAGE) { MdColor(onSurfaceVariantColor) }
+        mark(LINK) { MdColor(primaryColor) }
+        mark(BOLD) { MdBold() }
+        mark(ITALIC) { MdItalic() }
+        mark(STRIKE) { MdStrike() }
     }
 
     private fun hide(text: Editable, start: Int, end: Int) {
@@ -355,7 +307,7 @@ class MarkdownLiveStyler(
 }
 
 /** 所有行内预览 span 的标记接口；保存时会被过滤，不进入笔记富文本格式。 */
-interface MarkdownLiveSpan
+interface MarkdownLiveSpan : android.text.NoCopySpan
 
 private class MdMarker : ReplacementSpan(), MarkdownLiveSpan {
     override fun getSize(
@@ -379,7 +331,15 @@ private class MdMarker : ReplacementSpan(), MarkdownLiveSpan {
     ) = Unit
 }
 
-private class MdCodeBackground(color: Int) : ForegroundColorSpan(color), MarkdownLiveSpan
+private class MdCodeBackground(color: Int) : BackgroundColorSpan(color), MarkdownLiveSpan
+
+private class MdColor(color: Int) : ForegroundColorSpan(color), MarkdownLiveSpan
+
+private class MdMono : TypefaceSpan("monospace"), MarkdownLiveSpan
+
+private class MdItalic : StyleSpan(Typeface.ITALIC), MarkdownLiveSpan
+
+private class MdStrike : StrikethroughSpan(), MarkdownLiveSpan
 
 private class MdBold : StyleSpan(Typeface.BOLD), MarkdownLiveSpan
 
@@ -409,63 +369,6 @@ private class MdRelativeSize(size: Float) : MetricAffectingSpan(), MarkdownLiveS
     override fun updateMeasureState(tp: TextPaint) {
         tp.textSize = tp.textSize * relativeSize
     }
-}
-
-private class MdInline(
-    private val content: String,
-    private val style: Int = Typeface.NORMAL,
-    private val mono: Boolean = false,
-    private val color: Int? = null,
-    private val strike: Boolean = false,
-) : ReplacementSpan(), MarkdownLiveSpan {
-    override fun getSize(
-        paint: Paint,
-        text: CharSequence,
-        start: Int,
-        end: Int,
-        fm: Paint.FontMetricsInt?,
-    ): Int {
-        val old = paint.typeface
-        paint.typeface = typeface(old)
-        val metrics = paint.fontMetricsInt
-        fm?.let {
-            it.ascent = metrics.ascent
-            it.descent = metrics.descent
-            it.top = metrics.top
-            it.bottom = metrics.bottom
-            it.leading = metrics.leading
-        }
-        val width = paint.measureText(content).toInt()
-        paint.typeface = old
-        return width
-    }
-
-    override fun draw(
-        canvas: Canvas,
-        text: CharSequence,
-        start: Int,
-        end: Int,
-        x: Float,
-        top: Int,
-        y: Int,
-        bottom: Int,
-        paint: Paint,
-    ) {
-        val oldTypeface = paint.typeface
-        val oldColor = paint.color
-        paint.typeface = typeface(oldTypeface)
-        color?.let { paint.color = it }
-        canvas.drawText(content, x, y.toFloat(), paint)
-        if (strike) {
-            val offset = (paint.descent() - paint.ascent()) / 3f
-            canvas.drawLine(x, y - offset, x + paint.measureText(content), y - offset, paint)
-        }
-        paint.typeface = oldTypeface
-        paint.color = oldColor
-    }
-
-    private fun typeface(old: Typeface?): Typeface =
-        if (mono) Typeface.create(Typeface.MONOSPACE, style) else Typeface.create(old, style)
 }
 
 private class MdQuote : android.text.style.QuoteSpan(), MarkdownLiveSpan

@@ -10,12 +10,13 @@ import android.os.Build
 import android.util.Log
 import androidx.core.net.toUri
 import androidx.lifecycle.MutableLiveData
+import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.MemoXDatabase.Companion.DATABASE_NAME
-import cool.hin.memox.data.model.Attachment
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.FileAttachment
-import cool.hin.memox.data.model.isImage
+import cool.hin.memox.data.note.ImageReferences
+import cool.hin.memox.data.note.NoteDraftStore
 import cool.hin.memox.presentation.view.misc.Progress
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.presentation.viewmodel.progress.DeleteAttachmentProgress
@@ -314,57 +315,79 @@ fun InputStream.copyToLarge(target: OutputStream, bufferSize: Int = BUFFER_SIZE)
     return copyTo(out = target, bufferSize = bufferSize)
 }
 
-fun ContextWrapper.deleteAttachments(
+/** Conflict copies and duplicates can share bytes even when their display metadata differs. */
+private class RemovedAttachments {
+    private val images = mutableSetOf<String>()
+    private val files = mutableSetOf<String>()
+    private val audios = mutableSetOf<String>()
+    private val size get() = images.size + files.size + audios.size
+
+    fun add(pictures: List<FileAttachment>, documents: List<FileAttachment>, recordings: List<Audio>, encrypted: Boolean) {
+        pictures.mapTo(images) { storedName(it.localName, encrypted) }
+        documents.mapTo(files) { storedName(it.localName, encrypted) }
+        recordings.mapTo(audios) { storedName(it.name, encrypted) }
+    }
+
+    private fun storedName(name: String, encrypted: Boolean) = if (encrypted) "$name.enc" else name
+
+    fun deleteUnused(context: ContextWrapper, deletingNotes: Boolean, progress: MutableLiveData<Progress>? = null) {
+        if (size == 0) return
+        val rows = MemoXDatabase.getDatabase(context, false).value.getBaseNoteDao().getAttachmentReferences()
+        for (row in rows) {
+            val encrypted = row.note.protection.isEncrypted
+            for (image in row.note.images) images.remove(storedName(image.localName, encrypted))
+            for (file in row.files) files.remove(storedName(file.localName, encrypted))
+            for (audio in row.audios) audios.remove(storedName(audio.name, encrypted))
+            if (size == 0) return
+        }
+        if (deletingNotes && images.isNotEmpty()) {
+            val busy = ImageReferences.snapshot()
+            NoteDraftStore.retainImages(context, rows.map { it.note }, busy)
+            images.removeAll(busy)
+        }
+        var done = 0
+        progress?.postValue(DeleteAttachmentProgress(0, size))
+        fun delete(root: File, names: Set<String>) {
+            for (name in names) {
+                if (name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name) {
+                    val file = File(root, name)
+                    if (file.isFile) file.delete()
+                }
+                progress?.postValue(DeleteAttachmentProgress(++done, size))
+            }
+        }
+        if (images.isNotEmpty()) delete(context.getCurrentImagesDirectory(), images)
+        if (files.isNotEmpty()) delete(context.getCurrentFilesDirectory(), files)
+        if (audios.isNotEmpty()) delete(context.getCurrentAudioDirectory(), audios)
+    }
+}
+
+internal fun ContextWrapper.deleteAttachments(
     notes: Collection<BaseNote>,
     progress: MutableLiveData<Progress>? = null,
 ) {
-    val attachments = ArrayList<Attachment>()
-    notes.forEach { note ->
-        attachments.addAll(note.images)
-        attachments.addAll(note.files)
-        attachments.addAll(note.audios)
-    }
-    deleteAttachments(attachments, notes.map { it.id }.toLongArray(), progress)
+    val removed = RemovedAttachments()
+    for (note in notes) removed.add(note.images, note.files, note.audios, note.protection.isEncrypted)
+    removed.deleteUnused(this, deletingNotes = true, progress = progress)
+    if (notes.isNotEmpty()) WidgetProvider.sendBroadcast(this, notes.map { it.id }.toLongArray())
+    progress?.postValue(DeleteAttachmentProgress(inProgress = false))
 }
 
-fun ContextWrapper.deleteAttachments(
-    attachments: Collection<Attachment>,
-    ids: LongArray? = null,
-    progress: MutableLiveData<Progress>? = null,
+internal fun ContextWrapper.deleteAttachments(
+    images: List<FileAttachment> = emptyList(),
+    files: List<FileAttachment> = emptyList(),
+    audios: List<Audio> = emptyList(),
 ) {
-    if (attachments.isNotEmpty()) {
-        progress?.postValue(DeleteAttachmentProgress(0, attachments.size))
-        val imageRoot = getCurrentImagesDirectory()
-        val audioRoot = getCurrentAudioDirectory()
-        val fileRoot = getCurrentFilesDirectory()
-        attachments.forEachIndexed { index, attachment ->
-            val file =
-                when (attachment) {
-                    is Audio -> if (audioRoot != null) File(audioRoot, attachment.name) else null
-
-                    is FileAttachment -> {
-                        val root = if (attachment.isImage) imageRoot else fileRoot
-                        if (root != null) File(root, attachment.localName) else null
-                    }
-                }
-            if (file != null && file.exists()) {
-                file.delete()
-            }
-            progress?.postValue(DeleteAttachmentProgress(index + 1, attachments.size))
-        }
-    }
-    if (ids?.isNotEmpty() == true) {
-        WidgetProvider.sendBroadcast(this, ids)
-    }
-    progress?.postValue(DeleteAttachmentProgress(inProgress = false))
+    val removed = RemovedAttachments()
+    removed.add(images, files, audios, encrypted = false)
+    removed.deleteUnused(this, deletingNotes = false)
 }
 
 fun Context.getBackupDir() = getEmptyFolder("backup")
 
 fun Context.getExportedPath() = getEmptyFolder("exported")
 
-fun ContextWrapper.getLogsDir() =
-    getExternalMediaDirectory("logs") ?: File(filesDir, "logs").also { it.mkdir() }
+fun ContextWrapper.getLogsDir() = getDirectory(externalMediaDirs.firstOrNull() ?: filesDir, "logs")
 
 const val APP_LOG_FILE_NAME = "memox-logs"
 

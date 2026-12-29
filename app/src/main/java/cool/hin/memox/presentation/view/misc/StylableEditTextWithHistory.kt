@@ -3,6 +3,7 @@ package cool.hin.memox.presentation.view.misc
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
+import android.os.Build
 import android.text.Editable
 import android.text.Spanned
 import android.text.style.CharacterStyle
@@ -41,7 +42,24 @@ import cool.hin.memox.utils.isWebUrl
 class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
     HighlightableEditText(context, attrs) {
 
-    var isActionModeOn = false
+    internal var formattingActionMode: ActionMode? = null
+    internal var markdownSource = false
+
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        // Pasted URLSpans intercept long presses even when link previews are disabled.
+        val plain = markdownSource && id == android.R.id.paste && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+        return super.onTextContextMenuItem(if (plain) android.R.id.pasteAsPlainText else id)
+    }
+
+    internal fun refreshLinkCards() {
+        val editable = editableText
+        if (markdownSource) {
+            editable.getSpans(0, editable.length, LinkCardSpan::class.java).forEach(editable::removeSpan)
+        } else {
+            editable.applyLinkCards(this)
+        }
+    }
+
     private var changeHistory: ChangeHistory? = null
     private var updateModel: ((text: Editable) -> Unit)? = null
 
@@ -59,6 +77,7 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
                 changeHistory,
                 { text, start, count ->
                     clearHighlights()
+                    if (markdownSource) return@createTextWatcherWithHistory
                     val changedText = text.substring(start, start + count)
                     // 仅当：粘贴（count>1）或刚输入一个空白字符（空格/换行）时识别 URL。
                     // 输入换行/空格通常表示"一个链接写完"，向后扫描刚输入的链接并卡片化。
@@ -95,7 +114,7 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        if (!isActionModeOn) {
+        if (formattingActionMode == null) {
             super.onWindowFocusChanged(hasWindowFocus)
         }
     }

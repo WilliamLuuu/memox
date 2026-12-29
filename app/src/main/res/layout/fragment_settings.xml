@@ -180,6 +180,10 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
+                <include
+                    android:id="@+id/SyncCenter"
+                    layout="@layout/preference" />
+
                 <TextView
                     style="@style/PreferenceHeader"
                     android:layout_width="match_parent"
@@ -235,6 +239,10 @@
                 <include
                     layout="@layout/preference"
                     android:id="@+id/OneDriveSync" />
+
+                <include
+                    layout="@layout/preference"
+                    android:id="@+id/GitHubSync" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

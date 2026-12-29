@@ -1,109 +1,78 @@
 package cool.hin.memox.data.sync
 
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import okio.FileSystem
+import okio.Path.Companion.toOkioPath
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 
-/**
- * 远端笔记文件的"指纹缓存"。
- *
- * 同步时目录列表（WebDAV 的 PROPFIND / Graph 的 children）本来就会返回每个文件的
- * 文件名、大小和版本标识（lastModified / eTag），但旧实现完全没用这些元数据，
- * 而是无条件 GET 每一个 note.json，只为读出里面的 `modifiedTimestamp`。
- * N 条笔记 = N 次串行下载，哪怕一条都没改。
- *
- * 这个缓存把「文件指纹 -> 该文件里的 modifiedTimestamp」记在本地。
- * 下次同步只要指纹没变，就直接复用缓存里的时间戳，不用再下载。
- *
- * 指纹 = 文件名 + 版本标识 + 字节数，三者任一变化即视为内容已变，回退到 GET。
- */
-class SyncMetaCache private constructor(
-    private val entries: ConcurrentHashMap<Long, Entry>,
-) {
+/** Disposable proof that a particular remote revision matched local state. Never contains bodies. */
+internal class SyncMetaCache(directory: File, target: String) {
+    private val file = File(directory, "v2-sync-index.json").toOkioPath()
+    private val scope = fingerprint(target)
+    private val previous = load()
+    private val next = JSONObject()
+    private var dirty = false
 
-    data class Entry(
-        val fileName: String,
-        val version: String,
-        val size: Long,
-        val modifiedTimestamp: Long,
-    )
-
-    /**
-     * 指纹命中则返回缓存的 modifiedTimestamp，否则返回 null（调用方需自行下载）。
-     * 版本标识缺失（服务器没返回 lastModified/eTag）时一律返回 null，宁可多下不可下错。
-     */
-    fun timestampIfUnchanged(noteId: Long, fileName: String, version: String?, size: Long): Long? {
-        if (version.isNullOrEmpty()) return null
-        val entry = entries[noteId] ?: return null
-        if (entry.fileName != fileName) return null
-        if (entry.version != version) return null
-        if (entry.size != size) return null
-        return entry.modifiedTimestamp
-    }
-
-    fun put(noteId: Long, fileName: String, version: String?, size: Long, modifiedTimestamp: Long) {
-        if (version.isNullOrEmpty()) {
-            entries.remove(noteId)
-            return
+    private fun load(): JSONObject {
+        try {
+            val root = JSONObject(FileSystem.SYSTEM.read(file) { readUtf8() })
+            if (root.optString("scope") == scope) return root.getJSONObject("entries")
+        } catch (_: IOException) {
+            // A first sync, cache eviction or interrupted write requires a fresh comparison.
+        } catch (_: JSONException) {
+            // The index is never authoritative.
         }
-        entries[noteId] = Entry(fileName, version, size, modifiedTimestamp)
+        return JSONObject()
     }
 
-    /** 本地刚 PUT 过该笔记，服务端新版本标识未知，先作废，下次同步补一次 GET。 */
-    fun invalidate(noteId: Long) {
-        entries.remove(noteId)
+    fun previousStamp(name: String): String? = previous.optJSONArray(name)?.optString(2)?.ifEmpty { null }
+
+    fun unchanged(file: RemoteFile): Boolean {
+        val old = previous.optJSONArray(file.name) ?: return false
+        return !file.etag.isNullOrBlank() && file.size >= 0 && old.optString(0) == file.etag &&
+            old.optLong(1, -1) == file.size
     }
 
-    /** 丢弃两端都已不存在的笔记，避免缓存无限膨胀。 */
-    fun retainOnly(noteIds: Set<Long>) {
-        entries.keys.retainAll(noteIds)
+    fun matches(file: RemoteFile, stamp: String): Boolean {
+        if (!unchanged(file) || previousStamp(file.name) != stamp) return false
+        next.put(file.name, previous.getJSONArray(file.name))
+        return true
     }
 
-    fun serialize(): String {
-        val root = JSONObject()
-        for ((noteId, entry) in entries) {
-            root.put(
-                noteId.toString(),
-                JSONObject().apply {
-                    put(KEY_FILE_NAME, entry.fileName)
-                    put(KEY_VERSION, entry.version)
-                    put(KEY_SIZE, entry.size)
-                    put(KEY_TIMESTAMP, entry.modifiedTimestamp)
-                },
-            )
-        }
-        return root.toString()
+    fun record(name: String, tag: String?, size: Long, stamp: String) {
+        // Even without a validator the previous digest can distinguish concurrent edits after a GET.
+        if (matches(RemoteFile(name, size, tag), stamp)) return
+        dirty = true
+        next.put(name, JSONArray().put(tag.orEmpty()).put(size).put(stamp))
     }
 
-    companion object {
-        private const val KEY_FILE_NAME = "f"
-        private const val KEY_VERSION = "v"
-        private const val KEY_SIZE = "s"
-        private const val KEY_TIMESTAMP = "t"
+    fun retain(name: String) {
+        previous.optJSONArray(name)?.let { next.put(name, it) }
+    }
 
-        fun parse(serialized: String): SyncMetaCache {
-            val entries = ConcurrentHashMap<Long, Entry>()
-            if (serialized.isNotBlank()) {
-                try {
-                    val root = JSONObject(serialized)
-                    for (key in root.keys()) {
-                        val noteId = key.toLongOrNull() ?: continue
-                        val obj = root.optJSONObject(key) ?: continue
-                        val fileName = obj.optString(KEY_FILE_NAME)
-                        val version = obj.optString(KEY_VERSION)
-                        if (fileName.isEmpty() || version.isEmpty()) continue
-                        entries[noteId] =
-                            Entry(
-                                fileName = fileName,
-                                version = version,
-                                size = obj.optLong(KEY_SIZE, -1),
-                                modifiedTimestamp = obj.optLong(KEY_TIMESTAMP, 0),
-                            )
-                    }
-                } catch (_: Exception) {
-                    // 缓存损坏就当作没有缓存，退化为全量 GET（正确性不受影响）
-                }
+    /** Publish only after the entire sync succeeded. Rebuilding also prunes deleted UUIDs. */
+    fun save() {
+        if (!dirty && next.length() == previous.length()) return
+        val temp = file.parent!! / "${file.name}.tmp"
+        try {
+            FileSystem.SYSTEM.write(temp) {
+                writeUtf8(JSONObject().put("scope", scope).put("entries", next).toString())
             }
-            return SyncMetaCache(entries)
+            FileSystem.SYSTEM.atomicMove(temp, file)
+        } catch (_: IOException) {
+            // Keep the last complete index. The next single writer truncates any partial temp file.
         }
     }
 }
+
+internal fun fingerprint(value: String) = fingerprint(value.toByteArray())
+
+internal fun fingerprint(value: ByteArray): String =
+    android.util.Base64.encodeToString(
+        MessageDigest.getInstance("SHA-256").digest(value),
+        android.util.Base64.NO_WRAP,
+    )

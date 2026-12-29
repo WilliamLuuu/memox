@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_center_title">Sync center</string>
+    <string name="sync_center_summary">Check the last sync, sync now or manage attachments</string>
+    <string name="sync_center_close">Close sync center</string>
+    <string name="sync_center_disconnected">No service enabled. Choose a service in Settings → Sync to get started.</string>
+    <string name="sync_center_no_report">No sync report for this account yet</string>
+    <string name="sync_center_success">Last sync succeeded · %1$s</string>
+    <string name="sync_center_failed">Last sync failed · %1$s</string>
+    <string name="sync_center_network">Could not reach the service. Check your connection and try again.</string>
+    <string name="sync_center_auth">Access denied. Check your sign-in and permissions in the service settings.</string>
+    <string name="sync_center_conflict">A note changed during sync. Retry to get the latest changes.</string>
+    <string name="sync_center_data">Could not read the sync data. Check the remote files before retrying.</string>
+    <string name="sync_center_limit">The service reached a limit. Check your quota or retry later.</string>
+    <string name="sync_center_other">Could not finish syncing. Check the service settings and try again.</string>
+    <string name="sync_center_notes">Notes · %1$d uploaded · %2$d downloaded</string>
+    <string name="sync_center_traffic">Sent %1$s · Received %2$s\nHTTP message bodies only. Headers excluded.</string>
+    <string name="sync_center_now">Sync both ways now</string>
+    <string name="sync_center_retry">Retry two-way sync</string>
+    <string name="sync_center_history">View GitHub history</string>
+    <string name="sync_center_off">Background sync is off. Syncing manually keeps it off.</string>
+    <string name="sync_center_interval">Background sync checks about every %1$d min. Checks are less frequent when nothing changes.</string>
+    <string name="sync_center_lazy">Download attachments on demand</string>
+    <string name="sync_center_lazy_hint">When on, WebDAV, OneDrive and GitHub download attachments when you open a note. You’ll need a connection to open files you haven’t downloaded yet. Notes with encrypted content still download their attachments during sync.</string>
+</resources>

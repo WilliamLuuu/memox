@@ -7,7 +7,10 @@ import android.view.ViewGroup
 import android.widget.TextView
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import cool.hin.memox.R
+import cool.hin.memox.presentation.activity.main.fragment.settings.GitHubSettingsDialog
+import cool.hin.memox.presentation.activity.main.fragment.settings.observeGitHubStatus
 import cool.hin.memox.presentation.activity.main.fragment.settings.OneDriveSettingsDialog
+import cool.hin.memox.presentation.activity.main.fragment.settings.SyncCenterDialog
 import cool.hin.memox.presentation.activity.main.fragment.settings.WebDavSettingsDialog
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 
@@ -29,6 +32,11 @@ class AccountSheetDialog : BottomSheetDialogFragment() {
                 getString(R.string.not_connected)
             }
 
+        view.findViewById<View>(R.id.syncCenterRow).setOnClickListener {
+            val manager = requireActivity().supportFragmentManager
+            dismiss()
+            SyncCenterDialog.open(manager)
+        }
         view.findViewById<View>(R.id.onedriveRow).setOnClickListener {
             dismiss()
             OneDriveSettingsDialog().show(
@@ -42,6 +50,11 @@ class AccountSheetDialog : BottomSheetDialogFragment() {
                 requireActivity().supportFragmentManager,
                 WebDavSettingsDialog.TAG,
             )
+        }
+        view.findViewById<TextView>(R.id.githubStatus).observeGitHubStatus(viewLifecycleOwner, prefs)
+        view.findViewById<View>(R.id.githubRow).setOnClickListener {
+            dismiss()
+            GitHubSettingsDialog().show(requireActivity().supportFragmentManager, GitHubSettingsDialog.TAG)
         }
         return view
     }

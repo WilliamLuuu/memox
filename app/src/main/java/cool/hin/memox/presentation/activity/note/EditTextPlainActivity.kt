@@ -19,7 +19,6 @@ import cool.hin.memox.data.model.Type
 import cool.hin.memox.presentation.addIconButton
 import cool.hin.memox.presentation.setCancelButton
 import cool.hin.memox.presentation.setOnNextAction
-import cool.hin.memox.presentation.showKeyboard
 import cool.hin.memox.presentation.showToast
 import cool.hin.memox.presentation.viewmodel.preference.EditAction
 import cool.hin.memox.presentation.view.note.applyLinkCards
@@ -85,13 +84,6 @@ class EditTextPlainActivity : EditActivity(Type.NOTE) {
         }
         // Disable text formatting by providing a null callback
         binding.EnterBody.customSelectionActionModeCallback = null
-        binding.ContentLayout.setOnClickListener {
-            binding.EnterBody.apply {
-                requestFocus()
-                setSelection(length())
-                showKeyboard(this)
-            }
-        }
     }
 
     @SuppressLint("MissingSuperCall")

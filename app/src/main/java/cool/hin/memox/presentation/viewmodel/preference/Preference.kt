@@ -61,6 +61,7 @@ abstract class BasePreference<T>(
         return data as NotNullLiveData<T>
     }
 
+    @Synchronized
     internal fun save(value: T) {
         sharedPreferences.edit(true) { put(value) }
         cachedValue = value
@@ -171,6 +172,13 @@ class StringSetPreference(
     defaultValue: Set<String>,
     titleResId: Int? = null,
 ) : BasePreference<Set<String>>(sharedPreferences, defaultValue, titleResId) {
+
+    @Synchronized
+    internal fun update(transform: (Set<String>) -> Set<String>) {
+        val current = getFreshValue()
+        val next = transform(current)
+        if (next != current) save(next)
+    }
 
     override fun getValue(sharedPreferences: SharedPreferences): Set<String> {
         return sharedPreferences.getStringSet(key, defaultValue)!!

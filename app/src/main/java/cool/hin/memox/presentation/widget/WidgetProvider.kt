@@ -36,8 +36,6 @@ class WidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             ACTION_NOTES_MODIFIED,
             Intent.ACTION_LOCALE_CHANGED -> {
-                val app = context.applicationContext as MemoXApplication
-                val preferences = MemoXPreferences.getInstance(context)
                 val noteIds = intent.getLongArrayExtra(EXTRA_MODIFIED_NOTES)
                 if (noteIds != null) {
                     updateWidgets(context, noteIds)

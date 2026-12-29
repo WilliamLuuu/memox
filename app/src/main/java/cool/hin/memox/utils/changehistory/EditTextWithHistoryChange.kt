@@ -10,8 +10,11 @@ import android.text.style.TypefaceSpan
 import android.text.style.URLSpan
 import androidx.core.text.getSpans
 import cool.hin.memox.data.model.SpanRepresentation
+import cool.hin.memox.presentation.InlineImageReference
 import cool.hin.memox.presentation.applySpans
 import cool.hin.memox.presentation.clone
+import cool.hin.memox.presentation.inlineImageReferences
+import cool.hin.memox.presentation.placeInlineImage
 import cool.hin.memox.presentation.view.misc.StylableEditTextWithHistory
 import cool.hin.memox.presentation.view.misc.highlightableview.HighlightSpan
 import cool.hin.memox.utils.CompressUtility
@@ -26,7 +29,13 @@ class EditTextWithHistoryChange(
     override fun update(value: EditTextState, isUndo: Boolean) {
         editText.applyWithoutTextWatcher {
             val text = value.getEditableText().withoutSpans<HighlightSpan>()
+            // A bitmap may have arrived since this history entry was recorded.
+            for (reference in text.inlineImageReferences()) {
+                val image = reference.image ?: continue
+                if (text.getSpanStart(image) < 0) text.placeInlineImage(text.getSpanStart(reference), reference)
+            }
             setText(text)
+            editText.refreshLinkCards()
             updateModel.invoke(text)
             requestFocus()
             setSelection(value.cursorPos)
@@ -43,6 +52,8 @@ class EditTextState(text: Editable, val cursorPos: Int) {
 
     // Either Editable (for small text) or ByteArray (compressed, for large text and spans)
     private val textContent: Any
+    // Text compression keeps formatting only. Retain each image's identity at its original offset.
+    private val images: List<Pair<Int, InlineImageReference>>
 
     init {
         // Extract spans from the Editable
@@ -51,12 +62,14 @@ class EditTextState(text: Editable, val cursorPos: Int) {
             if (text.length > CompressUtility.COMPRESSION_THRESHOLD) {
                 // Extract spans from the Editable
                 val spans = extractSpansFromEditable(text)
+                images = text.inlineImageReferences().map { text.getSpanStart(it) to it }
                 // Compress text and spans together
                 CompressUtility.compressTextAndSpans(
                     text.toString(),
                     spans as List<SpanRepresentation>,
                 )
             } else {
+                images = emptyList()
                 text
             }
     }
@@ -127,7 +140,9 @@ class EditTextState(text: Editable, val cursorPos: Int) {
             is Editable -> textContent
             is ByteArray -> {
                 val (text, spans) = CompressUtility.decompressTextAndSpans(textContent)
-                text.applySpans(spans)
+                text.applySpans(spans).apply {
+                    for ((position, reference) in images) placeInlineImage(position, reference)
+                }
             }
             else -> SpannableStringBuilder()
         }

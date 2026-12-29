@@ -25,8 +25,10 @@ import cool.hin.memox.R
 import cool.hin.memox.data.model.Type
 import cool.hin.memox.data.model.ContentFormat
 import cool.hin.memox.presentation.markdown.MarkdownLiveStyler
-import cool.hin.memox.presentation.markdown.nextMarkdownListPrefix
 import cool.hin.memox.presentation.markdown.MarkdownRenderer
+import cool.hin.memox.presentation.markdown.continueMarkdownList
+import cool.hin.memox.presentation.markdown.insertMarkdownPrefix
+import cool.hin.memox.presentation.markdown.surroundMarkdown
 import cool.hin.memox.data.model.getNoteIdFromUrl
 import cool.hin.memox.data.model.getNoteTypeFromUrl
 import cool.hin.memox.data.model.isNoteUrl
@@ -38,13 +40,12 @@ import cool.hin.memox.presentation.dp
 import cool.hin.memox.presentation.hideKeyboard
 import cool.hin.memox.presentation.setControlsContrastColorForAllViews
 import cool.hin.memox.presentation.setOnNextAction
-import cool.hin.memox.presentation.showKeyboard
 import cool.hin.memox.presentation.showToast
+import cool.hin.memox.presentation.view.misc.StylableEditTextWithHistory
 import cool.hin.memox.presentation.view.note.TextFormattingAdapter
 import cool.hin.memox.presentation.view.note.action.AddBottomSheet
 import cool.hin.memox.presentation.viewmodel.preference.EditAction
 import cool.hin.memox.presentation.view.note.CheckboxSpan
-import cool.hin.memox.presentation.view.note.applyLinkCards
 import cool.hin.memox.utils.LinkMovementMethod
 import cool.hin.memox.utils.copyToClipBoard
 import cool.hin.memox.utils.findAllOccurrences
@@ -65,14 +66,12 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         // NOTE-type notes render images inline in the body, so the top image gallery is hidden.
         binding.ImageLayout.visibility = GONE
 
-        setupMarkdownMode()
         setupMarkdownLiveStyler()
 
         if (notallyModel.isNewNote) {
             binding.EnterBody.requestFocus()
         }
 
-        // Editor is always editable; initialise formatting/selection callbacks once.
         setupEditor()
     }
 
@@ -142,20 +141,6 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         )
     }
 
-    private fun continueMarkdownList(editable: Editable?) {
-        if (editable == null) return
-        val cursor = binding.EnterBody.selectionStart
-        if (cursor != binding.EnterBody.selectionEnd) return
-        if (cursor < 2 || editable[cursor - 1] != '\n') return
-
-        val lineStart = editable.lastIndexOf('\n', cursor - 2) + 1
-        val previousLine = editable.subSequence(lineStart, cursor - 1).toString()
-        val prefix = nextMarkdownListPrefix(previousLine) ?: return
-
-        editable.insert(cursor, prefix)
-        binding.EnterBody.setSelection(cursor + prefix.length)
-    }
-
     private fun setupMarkdownLiveStyler() {
         // 行内预览只改变 Editable 上的 span，不改原始文本；每次输入/移动光标后短暂防抖重排。
         markdownLiveStyler
@@ -178,10 +163,10 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
                     pendingNewline = count == 1 && before == 0 && s?.getOrNull(start) == '\n'
                 }
 
-                override fun afterTextChanged(s: android.text.Editable?) {
+                override fun afterTextChanged(s: Editable?) {
                     if (pendingNewline) {
                         pendingNewline = false
-                        if (markdownLiveStyler.isEnabled) continueMarkdownList(s)
+                        if (markdownLiveStyler.isEnabled) binding.EnterBody.continueMarkdownList()
                     }
                     markdownLiveStyler.schedule()
                 }
@@ -200,7 +185,8 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
     private fun setupMarkdownMode() {
         val isMarkdown = notallyModel.contentFormat == ContentFormat.MARKDOWN
         binding.MarkdownToolbar.removeAllViews()
-        binding.MarkdownToolbarScroll.isVisible = isMarkdown
+        binding.MarkdownToolbarScroll.isVisible = isMarkdown && !markdownPreviewVisible
+        configureTextActions(isMarkdown)
         updateBottomBarSpacing()
         markdownLiveStyler.setEnabled(isMarkdown && !markdownPreviewVisible)
         binding.Toolbar.menu.removeItem(R.id.MenuToggleMarkdownPreview)
@@ -229,9 +215,9 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         if (!isMarkdown) return
         val actions: List<MdAction> =
             listOf(
-                MdAction("H1", 0, R.string.md_h1) { insertAtLineStart("# ") },
-                MdAction("H2", 0, R.string.md_h2) { insertAtLineStart("## ") },
-                MdAction("H3", 0, R.string.md_h3) { insertAtLineStart("### ") },
+                MdAction("H1", 0, R.string.md_h1) { binding.EnterBody.insertMarkdownPrefix("# ") },
+                MdAction("H2", 0, R.string.md_h2) { binding.EnterBody.insertMarkdownPrefix("## ") },
+                MdAction("H3", 0, R.string.md_h3) { binding.EnterBody.insertMarkdownPrefix("### ") },
                 MdAction(null, R.drawable.format_bold, R.string.md_bold) {
                     surround("**", "**", getString(R.string.md_text))
                 },
@@ -245,16 +231,16 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
                     surround("`", "`", "code")
                 },
                 MdAction(null, R.drawable.format_list_bulleted, R.string.md_list) {
-                    insertAtLineStart("- ")
+                    binding.EnterBody.insertMarkdownPrefix("- ")
                 },
                 MdAction(null, R.drawable.format_list_numbered, R.string.md_numbered_list) {
-                    insertAtLineStart("1. ")
+                    binding.EnterBody.insertMarkdownPrefix("1. ")
                 },
                 MdAction(null, R.drawable.checkbox_outline, R.string.md_task) {
-                    insertAtLineStart("- [ ] ")
+                    binding.EnterBody.insertMarkdownPrefix("- [ ] ")
                 },
                 MdAction(null, R.drawable.format_quote, R.string.md_quote) {
-                    insertAtLineStart("> ")
+                    binding.EnterBody.insertMarkdownPrefix("> ")
                 },
                 MdAction(null, R.drawable.code_block, R.string.md_code_block) {
                     surround("```\n", "\n```", "")
@@ -354,29 +340,8 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         MarkdownRenderer.renderInto(binding.MarkdownPreview, notallyModel.body.toString())
     }
 
-    private fun surround(before: String, after: String, placeholder: String) {
-        val body = binding.EnterBody
-        val editable = body.text ?: return
-        val start = body.selectionStart.coerceAtLeast(0)
-        val end = body.selectionEnd.coerceAtLeast(start)
-        val selected = editable.substring(start, end)
-        val content = selected.ifEmpty { placeholder }
-        editable.replace(start, end, before + content + after)
-        body.setSelection(start + before.length + content.length)
-        notallyModel.body = editable
-    }
-
-    private fun insertAtLineStart(prefix: String) {
-        val body = binding.EnterBody
-        val editable = body.text ?: return
-        val cursor = body.selectionStart.coerceAtLeast(0)
-        val lineStart = editable.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let {
-            if (it < 0) 0 else it + 1
-        }
-        editable.insert(lineStart, prefix)
-        body.setSelection(cursor + prefix.length)
-        notallyModel.body = editable
-    }
+    private fun surround(before: String, after: String, placeholder: String) =
+        binding.EnterBody.surroundMarkdown(before, after, placeholder)
 
     override fun onDestroy() {
         previewRunnable?.let { previewHandler.removeCallbacks(it) }
@@ -385,7 +350,13 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
 
     override fun setStateFromModel(savedInstanceState: Bundle?) {
         super.setStateFromModel(savedInstanceState)
-        updateEditText()
+        binding.EnterBody.text = notallyModel.body
+        binding.EnterBody.refreshLinkCards()
+        if (markdownPreviewVisible) {
+            markdownPreviewVisible = false
+            binding.MarkdownPreview.isVisible = false
+            setupMarkdownMode()
+        }
         savedInstanceState?.let {
             val selectionStart = it.getInt(EXTRA_SELECTION_START, -1)
             val selectionEnd = it.getInt(EXTRA_SELECTION_END, -1)
@@ -397,47 +368,21 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         }
     }
 
-    private fun updateEditText() {
-        binding.EnterBody.text = notallyModel.body
-        (binding.EnterBody.text as? android.text.Spannable)?.applyLinkCards(binding.EnterBody)
+    private fun configureTextActions(isMarkdown: Boolean) {
+        val body = binding.EnterBody
+        body.configureSourceActions(this, isMarkdown)
+        if (isMarkdown && isTextFormattingMenuVisible) initBottomMenu()
     }
 
     private fun setupEditor() {
         setupMovementMethod()
-        binding.EnterBody.customSelectionActionModeCallback =
-            if (canEdit) {
-                FormattingActionModeCallback(this, binding.EnterBody)
-            } else null
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            binding.EnterBody.customInsertionActionModeCallback =
-                if (canEdit) {
-                    FormattingActionModeCallback(this, binding.EnterBody)
-                } else null
-        }
-        if (canEdit) {
-            binding.EnterBody.setOnSelectionChange { selStart, selEnd ->
-                if (selEnd - selStart > 0) {
-                    if (!isTextFormattingMenuVisible) {
-                        initBottomTextFormattingMenu()
-                    }
-                    textFormattingAdapter?.updateTextFormattingToggles(selStart, selEnd)
-                } else {
-                    if (isTextFormattingMenuVisible) {
-                        initBottomMenu()
-                    }
-                }
-            }
-        } else {
-            binding.EnterBody.setOnSelectionChange { _, _ -> }
-        }
-        binding.ContentLayout.setOnClickListener {
-            binding.EnterBody.apply {
-                requestFocus()
-                if (canEdit) {
-                    setSelection(length())
-                    showKeyboard(this)
-                }
+        binding.EnterBody.setOnSelectionChange { selStart, selEnd ->
+            if (binding.EnterBody.markdownSource) return@setOnSelectionChange
+            if (selEnd > selStart) {
+                if (!isTextFormattingMenuVisible) initBottomTextFormattingMenu()
+                textFormattingAdapter?.updateTextFormattingToggles(selStart, selEnd)
+            } else if (isTextFormattingMenuVisible) {
+                initBottomMenu()
             }
         }
     }
@@ -661,4 +606,22 @@ class EditNoteActivity : EditActivity(Type.NOTE) {
         private const val EXTRA_SELECTION_START = "memox.intent.extra.EXTRA_SELECTION_START"
         private const val EXTRA_SELECTION_END = "memox.intent.extra.EXTRA_SELECTION_END"
     }
+}
+
+// Markdown formatting belongs to the source toolbar. Rich-text actions only add spans,
+// which are deliberately discarded when a Markdown note is reopened.
+internal fun StylableEditTextWithHistory.configureSourceActions(
+    activity: android.app.Activity,
+    isMarkdown: Boolean,
+) {
+    if (markdownSource != isMarkdown) {
+        // The previous callback must still be installed when Android destroys its menu.
+        formattingActionMode?.finish()
+        markdownSource = isMarkdown
+        refreshLinkCards()
+    }
+    linksClickable = !isMarkdown
+    val callback = if (isMarkdown) null else FormattingActionModeCallback(activity, this)
+    customSelectionActionModeCallback = callback
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) customInsertionActionModeCallback = callback
 }

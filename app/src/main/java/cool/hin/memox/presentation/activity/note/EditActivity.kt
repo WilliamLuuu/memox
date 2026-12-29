@@ -1,6 +1,7 @@
 package cool.hin.memox.presentation.activity.note
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -17,12 +18,15 @@ import android.text.Editable
 import android.text.Spanned
 import android.text.style.URLSpan
 import android.util.Log
+import android.view.KeyEvent
+import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.View.GONE
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.view.ViewGroup.VISIBLE
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,14 +45,22 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
 import cool.hin.memox.R
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.data.model.Type
 import cool.hin.memox.data.model.generateBaseNote
+import cool.hin.memox.data.sync.DeferredAttachments
+import cool.hin.memox.data.sync.SyncJournal
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.databinding.ActivityEditBinding
+import cool.hin.memox.databinding.DialogInputBinding
 import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
-import cool.hin.memox.presentation.InlineImageSpan
+import cool.hin.memox.presentation.InlineImageReference
+import cool.hin.memox.presentation.attachDownloadedImages
+import cool.hin.memox.presentation.inlineImageReferences
+import cool.hin.memox.presentation.placeInlineImage
 import cool.hin.memox.presentation.activity.LockedActivity
 import cool.hin.memox.presentation.activity.main.MainActivity
 import cool.hin.memox.presentation.activity.main.MainActivity.Companion.EXTRA_FRAGMENT_TO_OPEN
@@ -70,6 +82,7 @@ import cool.hin.memox.presentation.setLightStatusAndNavBar
 import cool.hin.memox.presentation.setTextSizeSp
 import cool.hin.memox.presentation.setupProgressDialog
 import cool.hin.memox.presentation.setupReminderChip
+import cool.hin.memox.presentation.showAndFocus
 import cool.hin.memox.presentation.showKeyboard
 import cool.hin.memox.presentation.view.misc.NotNullLiveData
 import cool.hin.memox.presentation.view.note.ErrorAdapter
@@ -102,6 +115,7 @@ import cool.hin.memox.utils.textMaxLengthFilter
 import cool.hin.memox.utils.wrapWithChooser
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -128,6 +142,9 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         get() = true
 
     private val autoSaveHandler = Handler(Looper.getMainLooper())
+
+    private var attachmentLoad: Job? = null
+    private var attachmentMessage: Snackbar? = null
 
     private var suppressDraft = false
     private val autoSaveRunnable = Runnable {
@@ -267,6 +284,8 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         savedInstanceState: Bundle?,
         initListeners: Boolean,
     ) {
+        attachmentLoad?.cancel()
+        attachmentMessage?.dismiss()
         changeHistory.reset()
         if (persistedId == null || notallyModel.originalNote == null) {
             notallyModel.setState(id, intent.data == null)
@@ -304,6 +323,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
             showNoteLockScreen()
         } else {
             binding.ScrollView.visibility = VISIBLE
+            loadAttachments()
         }
         setupEditNoteReminderChip()
     }
@@ -311,7 +331,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun draftKey(): String =
         notallyModel.originalNote?.uuid?.takeIf { it.isNotEmpty() } ?: "local-${notallyModel.id}"
 
-    private fun restoreDraft() {
+    private suspend fun restoreDraft() {
         if (!isAskOnExit() || notallyModel.protection.isEncrypted) return
         val draft = cool.hin.memox.data.note.NoteDraftStore.load(this, draftKey()) ?: return
         if (draft.modifiedAt <= notallyModel.modifiedTimestamp) {
@@ -325,6 +345,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         notallyModel.files.value = draft.files
         notallyModel.audios.value = draft.audios
         notallyModel.modifiedTimestamp = draft.modifiedAt
+        notallyModel.reconcileAndAttachInlineImages()
     }
 
     private fun saveDraft() {
@@ -814,6 +835,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         val textMaxLengthFilter = application.textMaxLengthFilter()
         binding.EnterTitle.filters = textMaxLengthFilter
         binding.EnterBody.filters = textMaxLengthFilter
+        if (canEdit) binding.setupBodySpace()
 
         search.results.mergeSkipFirst(search.resultPos).observe(this) { (amount, pos) ->
             val hasResults = amount > 0
@@ -898,24 +920,12 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     }
 
     private fun promptAddLabel() {
-        val input =
-            android.widget.EditText(this).apply {
-                hint = getString(R.string.add_label)
-                setSingleLine()
+        showNoteLabelDialog { value ->
+            baseModel.insertLabel(value) {
+                if (!notallyModel.labels.contains(value)) notallyModel.labels.add(value)
+                bindLabels()
             }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.add_label)
-            .setView(input)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.save) { _, _ ->
-                val value = input.text.toString().trim()
-                if (value.isEmpty()) return@setPositiveButton
-                baseModel.insertLabel(value) {
-                    if (!notallyModel.labels.contains(value)) notallyModel.labels.add(value)
-                    bindLabels()
-                }
-            }
-            .show()
+        }
     }
 
     internal fun bindFolder() {
@@ -972,7 +982,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
                     var pos = startPos.coerceIn(0, text.length)
                     spans.forEach { span ->
                         text.insert(pos, IMAGE_PLACEHOLDER.toString())
-                        text.setSpan(span, pos, pos + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        text.placeInlineImage(pos, InlineImageReference(span.attachment, span))
                         pos += 1
                     }
                 }
@@ -981,7 +991,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     }
 
     /**
-     * Removes the inline image placeholders (and their [InlineImageSpan]s) whose attachment matches
+     * Removes the inline image placeholders whose attachment matches
      * one of [attachments] from the note body. The change goes through the change history
      * (undoable) and triggers [MemoXModel.syncImagesFromBody] so the `images` list and database
      * stay in sync. Used when an image is deleted from the full-screen viewer for NOTE-type notes.
@@ -994,29 +1004,60 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         }
         val localNames = attachments.map { it.localName }.toSet()
         binding.EnterBody.changeTextWithHistory { text ->
-            // Collect placeholder indices to remove, then delete from the end so earlier indices
-            // stay valid.
-            val toRemove = ArrayList<Int>()
-            for (i in 0 until text.length) {
-                if (text[i] == IMAGE_PLACEHOLDER) {
-                    val span = text.getSpans(i, i + 1, InlineImageSpan::class.java).firstOrNull()
-                    if (span != null && span.attachment.localName in localNames) {
-                        toRemove.add(i)
-                    }
+            for (reference in text.inlineImageReferences()) {
+                val position = text.getSpanStart(reference)
+                if (reference.attachment.localName in localNames && text[position] == IMAGE_PLACEHOLDER) {
+                    text.delete(position, position + 1)
                 }
-            }
-            for (idx in toRemove.asReversed()) {
-                text.getSpans(idx, idx + 1, InlineImageSpan::class.java).forEach {
-                    text.removeSpan(it)
-                }
-                text.delete(idx, idx + 1)
             }
         }
+    }
+
+    /** Never rebind the body or reset the selection after an asynchronous transfer. */
+    private fun loadAttachments(): Boolean {
+        val uuid = notallyModel.originalNote?.uuid ?: return false
+        if (!DeferredAttachments.pending(application, uuid)) return false
+        if (attachmentLoad?.isActive == true) return true
+        attachmentMessage?.dismiss()
+        val progress = Snackbar.make(binding.root, R.string.sync_download_attachments, Snackbar.LENGTH_INDEFINITE)
+            .setAnchorView(binding.BottomAppBarLayout)
+        attachmentMessage = progress
+        progress.show()
+        attachmentLoad = lifecycleScope.launch {
+            try {
+                val service = V2SyncService(application, SyncJournal.active(application))
+                val loaded = service.fetchAttachments(uuid)
+                if (isFinishing || notallyModel.originalNote?.uuid != uuid) return@launch
+                if (!loaded) {
+                    attachmentMessage = Snackbar.make(binding.root, R.string.sync_pending_attachments, Snackbar.LENGTH_INDEFINITE)
+                        .setAnchorView(binding.BottomAppBarLayout)
+                        .setAction(R.string.sync_retry_attachments) { loadAttachments() }
+                        .also { it.show() }
+                    return@launch
+                }
+                binding.ImagePreview.adapter?.notifyDataSetChanged()
+                fileAdapter.notifyDataSetChanged()
+                audioAdapter.notifyDataSetChanged()
+                if (notallyModel.type == Type.NOTE) {
+                    val pending = binding.EnterBody.editableText.inlineImageReferences().filter { it.image == null }
+                    if (pending.isEmpty()) return@launch
+                    val spans = notallyModel.loadInlineImages(pending)
+                    if (!isFinishing && notallyModel.originalNote?.uuid == uuid) {
+                        binding.EnterBody.editableText.attachDownloadedImages(spans)
+                        notallyModel.body.attachDownloadedImages(spans)
+                    }
+                }
+            } finally {
+                progress.dismiss()
+            }
+        }
+        return true
     }
 
     private fun setupImages() {
         val imageAdapter =
             PreviewImageAdapter(notallyModel.imageRoot) { position ->
+                if (loadAttachments()) return@PreviewImageAdapter
                 val intent =
                     Intent(this, ViewImageActivity::class.java).apply {
                         putExtra(ViewImageActivity.EXTRA_POSITION, position)
@@ -1069,7 +1110,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun setupFiles() {
         fileAdapter =
             PreviewFileAdapter({ fileAttachment ->
-                if (notallyModel.filesRoot == null) {
+                if (loadAttachments() || notallyModel.filesRoot == null) {
                     return@PreviewFileAdapter
                 }
                 val intent =
@@ -1143,7 +1184,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
 
     private fun setupAudios() {
         audioAdapter = AudioAdapter { position: Int ->
-            if (position != -1) {
+            if (position != -1 && !loadAttachments()) {
                 val audio = notallyModel.audios.value[position]
                 val intent = Intent(this, PlayAudioActivity::class.java)
                 intent.putExtra(PlayAudioActivity.EXTRA_AUDIO, audio)
@@ -1312,6 +1353,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     private fun unlockNoteContent() {
         cool.hin.memox.data.security.SecuritySession.onAuthenticated()
         binding.ScrollView.visibility = VISIBLE
+        loadAttachments()
     }
 
     data class Search(
@@ -1333,4 +1375,60 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         const val EXTRA_FOLDER_TO = "memox.intent.extra.FOLDER_TO"
         const val EXTRA_INITIAL_SEARCH_QUERY = "memox.intent.extra.INITIAL_SEARCH_QUERY"
     }
+}
+
+internal fun ActivityEditBinding.setupBodySpace() {
+    val body = EnterBody
+    val focusEnd = View.OnClickListener {
+        if (body.requestFocus()) {
+            body.setSelection(body.length())
+            body.context.showKeyboard(body)
+        }
+    }
+    ContentLayout.setOnClickListener(focusEnd)
+    BodyEndSpace.setOnClickListener(focusEnd)
+    BodyEndSpace.setOnCreateContextMenuListener { menu, _, _ ->
+        val clipboard = ContextCompat.getSystemService(body.context, ClipboardManager::class.java)
+        if (body.isEnabled && body.keyListener != null && clipboard?.hasPrimaryClip() == true) {
+            menu.add(Menu.NONE, android.R.id.paste, Menu.NONE, android.R.string.paste)
+                .setOnMenuItemClickListener { item ->
+                    if (!body.requestFocus()) return@setOnMenuItemClickListener false
+                    body.setSelection(body.length())
+                    body.onTextContextMenuItem(item.itemId)
+                }
+        }
+    }
+}
+
+internal fun Activity.showNoteLabelDialog(onSave: (String) -> Unit): androidx.appcompat.app.AlertDialog {
+    val binding = DialogInputBinding.inflate(layoutInflater)
+    val input = binding.EditText
+    input.setSingleLine()
+    input.imeOptions = EditorInfo.IME_ACTION_DONE
+    val dialog =
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.add_label)
+            .setView(binding.root)
+            .setCancelButton()
+            .setPositiveButton(R.string.save, null)
+            .showAndFocus(input)
+    val save = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+    save.isEnabled = false
+    input.doAfterTextChanged { save.isEnabled = !it.isNullOrBlank() }
+    // The default AlertDialog button posts its callback, leaving time for a second IME action.
+    save.setOnClickListener {
+        if (!dialog.isShowing || !save.isEnabled) return@setOnClickListener
+        val value = input.text.toString().trim()
+        dialog.dismiss()
+        onSave(value)
+    }
+    input.setOnEditorActionListener { _, action, event ->
+        val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER || event?.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+        if (action != EditorInfo.IME_ACTION_DONE && !enter) return@setOnEditorActionListener false
+        if (event == null || event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            save.performClick()
+        }
+        true
+    }
+    return dialog
 }

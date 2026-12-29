@@ -7,13 +7,11 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters
-import cool.hin.memox.data.MemoXDatabase
-import cool.hin.memox.data.model.Converters
-import cool.hin.memox.data.sync.SyncRouter
+import cool.hin.memox.data.note.purgeTrash
 import cool.hin.memox.presentation.format
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import java.util.Date
-import kotlin.collections.isNotEmpty
+import kotlinx.coroutines.CancellationException
 
 class AutoRemoveDeletedNotesWorker(private val context: Context, params: WorkerParameters) :
     CoroutineWorker(context, params) {
@@ -43,37 +41,17 @@ suspend fun ContextWrapper.removeOldDeletedNotes(): ListenableWorker.Result {
         "Removing notes that have been deleted for $days days or more (since: ${Date(before).format()})",
     )
 
-    val database = MemoXDatabase.getDatabase(this, false).value
-    val baseNoteDao = database.getBaseNoteDao()
-
     return try {
-        val ids = baseNoteDao.getDeletedNoteIdsOlderThan(before)
-        if (ids.isNotEmpty()) {
-            val notes = baseNoteDao.getByIds(ids)
-            val imageStrings = baseNoteDao.getImages(ids)
-            val fileStrings = baseNoteDao.getFiles(ids)
-            val audioStrings = baseNoteDao.getAudios(ids)
-
-            val images = imageStrings.flatMap { json -> Converters.jsonToFiles(json) }
-            val files = fileStrings.flatMap { json -> Converters.jsonToFiles(json) }
-            val audios = audioStrings.flatMap { json -> Converters.jsonToAudios(json) }
-
-            // Delete from the active sync provider (records tombstones) before deleting locally,
-            // otherwise a later sync would re-download the remote copies
-            try {
-                SyncRouter.deleteRemoteNotes(app, notes)
-            } catch (e: Exception) {
-                Log.w(AutoRemoveDeletedNotesWorker.TAG, "Failed to delete remote notes", e)
-            }
-
-            baseNoteDao.delete(ids)
-            deleteAttachments(images + files + audios, ids)
+        val removed = app.purgeTrash(before)
+        if (removed > 0) {
             log(
                 AutoRemoveDeletedNotesWorker.TAG,
-                msg = "Auto removed ${ids.size} deleted notes after $days days",
+                msg = "Auto removed $removed deleted notes after $days days",
             )
         }
         ListenableWorker.Result.success()
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         log(
             AutoRemoveDeletedNotesWorker.TAG,

@@ -1,390 +1,219 @@
 package cool.hin.memox.data.sync.onedrive
 
-import android.content.Context
-import android.net.Uri
+import cool.hin.memox.data.sync.RemoteData
+import cool.hin.memox.data.sync.SyncConflict
+import cool.hin.memox.data.sync.V2_ROOT
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import okhttp3.CacheControl
+import okhttp3.ConnectionPool
+import okhttp3.EventListener
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONException
 import org.json.JSONObject
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 
-/**
- * Microsoft Graph API client for OneDrive, using the path-based DriveItem API.
- *
- * All paths are relative to the user's OneDrive root, e.g. `memoX/notes/foo.json`.
- * Path-based PUT/GET auto-create parent folders, so explicit folder creation is
- * only needed to pre-create empty directories before listing.
- *
- * Large files (>= 4 MB) are uploaded via an upload session in 5 MB chunks.
- */
-class OneDriveClient(private val context: Context) {
+internal val driveUrl = "https://graph.microsoft.com/v1.0/me/drive".toHttpUrl()
+private val binary = "application/octet-stream".toMediaType()
+private val json = "application/json".toMediaType()
+private val noCache = CacheControl.Builder().noStore().noCache().build()
+private val tagPattern = Regex("\"[!#-~]+\"")
 
-    /**
-     * 复用同一个 OkHttpClient（连接池 / TLS 会话 / 线程池共享）。
-     * 之前每次同步都 new 一个，导致每个请求都要重新对 graph.microsoft.com 握手。
-     */
-    private val httpClient: OkHttpClient
-        get() = sharedHttpClient
+internal fun String.isDriveName() = isNotBlank() && this != "." && this != ".." &&
+    none { it == '/' || it == '\\' || it == ':' || it.isISOControl() }
 
-    private val authHelper = OneDriveAuthHelper
+internal fun itemUrl(path: String, action: String? = null): HttpUrl {
+    if (path != V2_ROOT && !path.startsWith("$V2_ROOT/") && path != V2_ROOT.substringBefore('/')) {
+        throw IOException("Invalid OneDrive path")
+    }
+    val builder = driveUrl.newBuilder().addPathSegment("root:")
+    for (segment in path.split('/')) {
+        if (!segment.isDriveName()) throw IOException("Invalid OneDrive path")
+        builder.addPathSegment(segment)
+    }
+    if (action != null) builder.encodedPath(builder.build().encodedPath + ":/" + action)
+    return builder.build()
+}
 
-    private val baseUrl = "https://graph.microsoft.com/v1.0/me/drive/root:"
+internal fun JSONObject.text(key: String) = (opt(key) as? String)?.takeIf { it.isNotBlank() }
+internal fun JSONObject.strongTag() = text("eTag")?.takeIf(tagPattern::matches)
+private fun Response.strongTag() = headers("ETag").singleOrNull()?.takeIf(tagPattern::matches)
 
-    /** Returns a valid access token, or null if the user is not signed in / refresh failed. */
-    private suspend fun token(): String? = authHelper.getValidAccessToken(context)
+internal fun Response.fail(): Nothing {
+    if (code == 409 || code == 412) throw SyncConflict()
+    throw IOException("OneDrive ${request.method} failed (HTTP $code)")
+}
 
-    /** Test connection: fetch the drive root to confirm the token works. */
-    suspend fun testConnection(): Result<String> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            val request =
-                Request.Builder()
-                    .url("https://graph.microsoft.com/v1.0/me/drive")
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    Result.success("OK")
-                } else {
-                    Result.failure(IOException("HTTP ${response.code}: ${response.message}"))
-                }
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
+internal fun Response.document(): JSONObject = try {
+    JSONObject(body?.string() ?: throw IOException("Missing OneDrive response"))
+} catch (_: JSONException) {
+    throw IOException("Invalid OneDrive response")
+}
+
+internal fun Response.isMissing() = code == 404 && document().optJSONObject("error")?.text("code") == "itemNotFound"
+
+private fun transferUrl(raw: String?): HttpUrl = raw?.toHttpUrlOrNull()?.takeIf {
+    it.isHttps && it.username.isEmpty() && it.password.isEmpty() && it.fragment == null
+} ?: throw IOException("Invalid OneDrive transfer URL")
+
+/** Synchronous Graph requests run on the V2 service's IO dispatcher, pinned to one sign-in. */
+internal class OneDriveClient(
+    private val currentAccount: () -> String,
+    private val accessToken: (String) -> String?,
+    httpClient: OkHttpClient,
+    events: EventListener,
+) {
+    val account = currentAccount()
+    private val http = httpClient.newBuilder().followRedirects(false).cache(null).eventListener(events).build()
+
+    fun checkAccount() {
+        if (account.isBlank()) throw IOException("OneDrive not signed in")
+        if (account != currentAccount()) throw IOException("OneDrive account changed")
+    }
+
+    /** Only Graph requests get a bearer. Pre-authenticated download and session URLs never do. */
+    fun <T> execute(builder: Request.Builder, graph: Boolean = true, block: (Response) -> T): T {
+        checkAccount()
+        if (graph) {
+            val token = accessToken(account) ?: throw IOException("OneDrive not signed in")
+            checkAccount()
+            builder.header("Authorization", "Bearer $token")
+        }
+        val request = builder.cacheControl(noCache).build()
+        val response = try {
+            http.newCall(request).execute()
+        } catch (_: IOException) {
+            throw IOException("OneDrive network request failed")
+        }
+        return response.use(block).also { checkAccount() }
+    }
+
+    fun directory(path: String): JSONObject? = execute(Request.Builder().url(itemUrl(path))) {
+        when {
+            it.code == 200 -> it.document()
+            it.isMissing() -> null
+            else -> it.fail()
         }
     }
 
-    /**
-     * Create a folder at the given path (e.g. `memoX/notes`). Parent folders are created
-     * automatically by Graph. A 409 (already exists) is treated as success.
-     */
-    suspend fun createDirectory(path: String): Result<Unit> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        val (parentPath, name) = splitParent(path)
-        return try {
-            val parentUrl = if (parentPath.isEmpty()) {
-                "https://graph.microsoft.com/v1.0/me/drive/root/children"
-            } else {
-                "$baseUrl${encodePath(parentPath)}:/children"
+    fun createDirectory(path: String) {
+        val parent = path.substringBeforeLast('/', "")
+        val url = if (parent.isEmpty()) driveUrl.newBuilder().addPathSegments("root/children").build()
+            else itemUrl(parent, "children")
+        val name = path.substringAfterLast('/')
+        val data = JSONObject().put("name", name).put("folder", JSONObject())
+            .put("@microsoft.graph.conflictBehavior", "fail")
+        val created = execute(Request.Builder().url(url).post(data.toString().toRequestBody(json))) {
+            when (it.code) {
+                200, 201 -> it.document()
+                409 -> null
+                else -> it.fail()
             }
-            val body = JSONObject().apply {
-                put("name", name)
-                put("folder", JSONObject())
-                put("@microsoft.graph.conflictBehavior", "fail")
-            }.toString()
-            val request =
-                Request.Builder()
-                    .url(parentUrl)
-                    .header("Authorization", "Bearer $token")
-                    .header("Content-Type", "application/json")
-                    .post(body.toRequestBody("application/json".toMediaType()))
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful || response.code == 201 || response.code == 409) {
-                    Result.success(Unit)
-                } else {
-                    val msg = parseError(response.body?.string())
-                    Result.failure(IOException("Create folder failed: ${response.code} $msg"))
-                }
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
+        } ?: directory(path)
+        if (created?.optJSONObject("folder") == null || created.text("name") != name) throw SyncConflict()
     }
 
-    /** Check whether a file or folder exists at the given path. */
-    suspend fun exists(path: String): Boolean {
-        val token = token() ?: return false
-        return try {
-            val request =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}")
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            httpClient.newCall(request).execute().use { response -> response.isSuccessful }
-        } catch (_: Exception) {
-            false
-        }
-    }
-    /** Upload a file (small files < 4 MB use simple PUT; larger use an upload session). */
-    suspend fun upload(path: String, data: ByteArray): Result<Unit> {
-        return if (data.size < MAX_SIMPLE_UPLOAD) {
-            uploadSimple(path, data, ifMatch = null, createOnly = false)
-        } else {
-            uploadSession(path, data, ifMatch = null, createOnly = false)
-        }
-    }
-
-    /**
-     * Conditional upload: `ifMatch` guards an existing file, `createOnly` refuses to replace one.
-     * A rejected precondition (412, or 409 for `If-None-Match: *`) is reported separately so the
-     * caller can preserve the other writer's content instead of overwriting it.
-     */
-    suspend fun uploadConditional(
-        path: String,
-        data: ByteArray,
-        ifMatch: String?,
-        createOnly: Boolean,
-    ): ConditionalResult {
-        val result =
-            if (data.size < MAX_SIMPLE_UPLOAD) {
-                uploadSimple(path, data, ifMatch, createOnly)
-            } else {
-                uploadSession(path, data, ifMatch, createOnly)
-            }
-        return result.fold(
-            onSuccess = { ConditionalResult.SUCCESS },
-            onFailure = {
-                if (it is OneDrivePreconditionException) {
-                    ConditionalResult.PRECONDITION_FAILED
-                } else {
-                    ConditionalResult.ERROR
-                }
-            },
-        )
-    }
-
-    private fun Request.Builder.condition(ifMatch: String?, createOnly: Boolean): Request.Builder =
-        apply {
+    fun read(path: String, ifMatch: String?): RemoteData? {
+        var redirect: HttpUrl? = null
+        var tag: String? = null
+        val direct = execute(Request.Builder().url(itemUrl(path, "content")).condition(ifMatch)) {
+            tag = it.strongTag()
             when {
-                !ifMatch.isNullOrBlank() -> header("If-Match", ifMatch)
-                createOnly -> header("If-None-Match", "*")
+                it.code == 200 -> RemoteData(it.contentBytes(), tag)
+                it.code == 302 -> {
+                    redirect = transferUrl(it.header("Location"))
+                    null
+                }
+                it.isMissing() -> null
+                else -> it.fail()
             }
         }
-
-    private fun preconditionFailure(code: Int, message: String): IOException =
-        if (code == 412 || code == 409) OneDrivePreconditionException(message) else IOException(message)
-
-    private suspend fun uploadSimple(
-        path: String,
-        data: ByteArray,
-        ifMatch: String?,
-        createOnly: Boolean,
-    ): Result<Unit> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            val request =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}:/content")
-                    .header("Authorization", "Bearer $token")
-                    .header("Content-Type", "application/octet-stream")
-                    .condition(ifMatch, createOnly)
-                    .put(data.toRequestBody("application/octet-stream".toMediaType()))
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful || response.code == 201 || response.code == 204) {
-                    Result.success(Unit)
-                } else {
-                    Result.failure(
-                        preconditionFailure(
-                            response.code,
-                            "Upload failed: ${response.code} ${parseError(response.body?.string())}",
-                        )
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
+        val url = redirect ?: return direct
+        return execute(Request.Builder().url(url), graph = false) {
+            if (it.code != 200) it.fail()
+            // The CDN's validator need not be the driveItem's validator.
+            RemoteData(it.contentBytes(), tag)
         }
     }
-    /** Upload a large file (> 4 MB) via a resumable upload session in 5 MB chunks. */
-    private suspend fun uploadSession(
-        path: String,
-        data: ByteArray,
-        ifMatch: String?,
-        createOnly: Boolean,
-    ): Result<Unit> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            // 1. Create the upload session
-            val sessionBody = JSONObject().apply {
-                put("@microsoft.graph.conflictBehavior", "replace")
-                put("name", path.substringAfterLast('/'))
-            }.toString()
-            val sessionRequest =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}:/createUploadSession")
-                    .header("Authorization", "Bearer $token")
-                    .header("Content-Type", "application/json")
-                    .condition(ifMatch, createOnly)
-                    .post(sessionBody.toRequestBody("application/json".toMediaType()))
-                    .build()
-            val uploadUrl: String = httpClient.newCall(sessionRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return Result.failure(
-                        preconditionFailure(
-                            response.code,
-                            "Create upload session failed: ${response.code}",
-                        )
-                    )
-                }
-                JSONObject(response.body?.string() ?: "{}").getString("uploadUrl")
-            }
 
-            // 2. Upload chunks
-            val chunkSize = 5 * 1024 * 1024 // 5 MB
-            var offset = 0
-            while (offset < data.size) {
-                val end = minOf(offset + chunkSize, data.size)
-                val chunk = data.copyOfRange(offset, end)
-                val rangeHeader = "bytes $offset-${end - 1}/${data.size}"
-                val chunkRequest =
-                    Request.Builder()
-                        .url(uploadUrl)
-                        .header("Content-Range", rangeHeader)
-                        .put(chunk.toRequestBody("application/octet-stream".toMediaType()))
-                        .build()
-                httpClient.newCall(chunkRequest).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        return Result.failure(IOException("Chunk upload failed at $rangeHeader: ${response.code}"))
+    private fun Response.contentBytes() = body?.bytes() ?: throw IOException("Missing OneDrive file")
+
+    private fun Request.Builder.condition(ifMatch: String?, createOnly: Boolean = false) = apply {
+        if (ifMatch != null) {
+            if (createOnly || !tagPattern.matches(ifMatch)) throw IOException("Invalid OneDrive precondition")
+            header("If-Match", ifMatch)
+        } else if (createOnly) header("If-None-Match", "*")
+    }
+
+    fun delete(path: String, ifMatch: String?) {
+        execute(Request.Builder().url(itemUrl(path)).condition(ifMatch).delete()) {
+            if (it.code != 204 && it.code != 200 && !it.isMissing()) it.fail()
+        }
+    }
+
+    fun write(path: String, bytes: ByteArray, ifMatch: String?, createOnly: Boolean): String? {
+        val request = Request.Builder().condition(ifMatch, createOnly)
+        if (bytes.size < MAX_SIMPLE_UPLOAD) {
+            val url = itemUrl(path, "content").newBuilder().apply {
+                if (createOnly) addQueryParameter("@microsoft.graph.conflictBehavior", "fail")
+            }.build()
+            return execute(request.url(url).put(bytes.toRequestBody(binary))) { it.uploaded() }
+        }
+        val item = JSONObject().put("name", path.substringAfterLast('/'))
+            .put("@microsoft.graph.conflictBehavior", if (createOnly) "fail" else "replace")
+        val data = JSONObject().put("item", item).toString().toRequestBody(json)
+        val url = execute(request.url(itemUrl(path, "createUploadSession")).post(data)) {
+            if (it.code != 200 && it.code != 201) it.fail()
+            transferUrl(it.document().text("uploadUrl"))
+        }
+        var offset = 0
+        while (true) {
+            val length = minOf(CHUNK_SIZE, bytes.size - offset)
+            val end = offset + length
+            val chunk = Request.Builder().url(url).header("Content-Range", "bytes $offset-${end - 1}/${bytes.size}")
+                .put(bytes.toRequestBody(binary, offset, length))
+            if (end == bytes.size) {
+                // Session creation checked the original eTag. Recheck it just before auto-commit.
+                if (ifMatch != null) {
+                    val metadata = itemUrl(path).newBuilder().addQueryParameter("\$select", "eTag").build()
+                    execute(Request.Builder().url(metadata)) {
+                        if (it.isMissing()) throw SyncConflict()
+                        if (it.code != 200) it.fail()
+                        if (it.document().strongTag() != ifMatch) throw SyncConflict()
                     }
                 }
-                offset = end
+                return execute(chunk, graph = false) { it.uploaded() }
             }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /** Download a file as a byte array. */
-    suspend fun download(path: String): Result<ByteArray> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            val request =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}:/content")
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    Result.success(response.body?.bytes() ?: ByteArray(0))
-                } else {
-                    Result.failure(IOException("Download failed: ${response.code} ${parseError(response.body?.string())}"))
+            execute(chunk, graph = false) {
+                if (it.code != 202) it.fail()
+                val ranges = it.document().optJSONArray("nextExpectedRanges")
+                if (ranges?.optString(0)?.substringBefore('-')?.toIntOrNull() != end) {
+                    throw IOException("Incomplete OneDrive upload")
                 }
             }
-        } catch (e: Exception) {
-            Result.failure(e)
+            offset = end
         }
     }
 
-    /** Delete a file or folder at the given path. A 404 is treated as success. */
-    suspend fun delete(path: String): Result<Unit> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            val request =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}")
-                    .header("Authorization", "Bearer $token")
-                    .delete()
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful || response.code == 204 || response.code == 404) {
-                    Result.success(Unit)
-                } else {
-                    Result.failure(IOException("Delete failed: ${response.code} ${parseError(response.body?.string())}"))
-                }
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /** List the direct children of a folder path. */
-    suspend fun listFiles(path: String): Result<List<OneDriveFile>> {
-        val token = token() ?: return Result.failure(IOException("Not signed in"))
-        return try {
-            val request =
-                Request.Builder()
-                    .url("$baseUrl${encodePath(path)}:/children")
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val json = JSONObject(response.body?.string() ?: "{}")
-                    val array = json.optJSONArray("value") ?: return@use Result.success(emptyList())
-                    val files = mutableListOf<OneDriveFile>()
-                    for (i in 0 until array.length()) {
-                        val item = array.getJSONObject(i)
-                        val name = item.optString("name")
-                        val isFolder = item.has("folder")
-                        val size = item.optLong("size", 0)
-                        val eTag =
-                            item.optString("eTag").takeIf { it.isNotEmpty() }
-                                ?: item.optString("lastModifiedDateTime").takeIf { it.isNotEmpty() }
-                        files.add(
-                            OneDriveFile(
-                                name = name,
-                                path = "$path/$name",
-                                isDirectory = isFolder,
-                                size = size,
-                                eTag = eTag,
-                            )
-                        )
-                    }
-                    Result.success(files)
-                } else {
-                    Result.failure(IOException("List failed: ${response.code} ${parseError(response.body?.string())}"))
-                }
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    private fun encodePath(path: String): String {
-        // Graph path-based URLs require a leading '/' after 'root:', e.g.
-        // 'root:/memoX/notes/file.json:/content'. Each segment is URL-encoded
-        // but '/' separators are preserved.
-        if (path.isEmpty()) return ""
-        val encoded = path.split('/').joinToString("/") { Uri.encode(it) }
-        return "/$encoded"
-    }
-
-    private fun splitParent(path: String): Pair<String, String> {
-        val idx = path.lastIndexOf('/')
-        return if (idx < 0) Pair("", path) else Pair(path.substring(0, idx), path.substring(idx + 1))
-    }
-
-    private fun parseError(body: String?): String {
-        if (body.isNullOrEmpty()) return ""
-        return try {
-            val json = JSONObject(body)
-            json.optJSONObject("error")?.optString("message") ?: ""
-        } catch (_: Exception) {
-            ""
-        }
+    private fun Response.uploaded(): String? = when (code) {
+        200, 201 -> document().strongTag() ?: strongTag()
+        204 -> strongTag()
+        else -> fail()
     }
 
     companion object {
-        private const val TAG = "OneDriveClient"
-        private const val MAX_SIMPLE_UPLOAD = 4 * 1024 * 1024 // 4 MB
-
-        /** 进程级共享，避免每次同步重建连接池导致的重复 TCP/TLS 握手。 */
-        private val sharedHttpClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .writeTimeout(120, TimeUnit.SECONDS)
-                .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
-                .build()
+        private const val MAX_SIMPLE_UPLOAD = 4 * 1024 * 1024
+        private const val CHUNK_SIZE = 5 * 1024 * 1024 // 16 Graph upload units of 320 KiB.
+        val sharedHttpClient by lazy {
+            OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS)
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES)).build()
         }
     }
 }
-
-data class OneDriveFile(
-    val name: String,
-    val path: String,
-    val isDirectory: Boolean,
-    val size: Long,
-    /** Graph 的 eTag，内容变化时会变；用于跳过没变过的 note.json 的 GET。 */
-    val eTag: String? = null,
-)
-
-/** Outcome of a conditional write; `PRECONDITION_FAILED` means another writer got there first. */
-enum class ConditionalResult { SUCCESS, PRECONDITION_FAILED, ERROR }
-
-/** A 412/409 from Graph: the If-Match / If-None-Match precondition did not hold. */
-class OneDrivePreconditionException(message: String) : IOException(message)

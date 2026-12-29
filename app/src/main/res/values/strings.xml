@@ -80,7 +80,7 @@
     <string name="webdav_success">Sync successful</string>
     <string name="webdav_error">Sync failed: %1$s</string>
     <string name="webdav_not_configured">WebDAV not configured</string>
-    <string name="webdav_import_confirm">This will download the backup from WebDAV and import it into the app. Existing notes with the same ID will be skipped as duplicates. Continue?</string>
+    <string name="webdav_import_confirm">Download notes and attachments from WebDAV? Server versions will replace matching notes, including newer local edits. Notes found only on this device will stay.</string>
     <string name="onedrive_sync">OneDrive Sync</string>
     <string name="onedrive_sign_in">Sign in with Microsoft</string>
     <string name="onedrive_signed_in_as">Signed in as %1$s</string>
@@ -101,10 +101,34 @@
     <string name="onedrive_success">Sync successful</string>
     <string name="onedrive_error">Sync failed: %1$s</string>
     <string name="onedrive_sign_out">Sign out</string>
-    <string name="onedrive_import_confirm">This will download the backup from OneDrive and import it into the app. Existing notes with the same ID will be skipped as duplicates. Continue?</string>
+    <string name="onedrive_import_confirm">Download notes and attachments from OneDrive? Server versions will replace matching notes, including newer local edits. Notes found only on this device will stay.</string>
+    <string name="sync_run_summary">Uploaded %1$d, downloaded %2$d, deleted locally %3$d. Conflicts %4$d, deferred deletions %5$d.</string>
+    <string name="sync_download_attachments">Downloading attachments…</string>
+    <string name="sync_pending_attachments">Some attachments are still online. Check the connection and selected sync account.</string>
+    <string name="sync_need_local_attachments">Download all attachments before continuing. Turn off on-demand downloads and sync with the original account.</string>
+    <string name="sync_retry_attachments">Retry</string>
     <string name="onedrive_auth_failed">Microsoft sign-in failed: %1$s</string>
-    <string name="onedrive_provider_conflict">WebDAV sync is enabled. Enable OneDrive will disable WebDAV sync. Continue?</string>
-    <string name="webdav_provider_conflict">OneDrive sync is enabled. Enable WebDAV will disable OneDrive sync. Continue?</string>
+    <string name="sync_provider_switch_hint">Saving or syncing with this provider turns off the current one.</string>
+    <string name="sync_connection_success">Connection successful</string>
+    <string name="sync_last_failure">Last sync failed. Sync again for details.</string>
+    <string name="github_sync">GitHub Sync</string>
+    <string name="github_sync_enabled">Enable GitHub Sync</string>
+    <string name="github_private_repo_hint">Use a private GitHub.com repository with an initial commit and an existing branch. Each file, including attachments, must be 16 MiB or smaller.</string>
+    <string name="github_history_warning">A private repository can retain deleted files in Git history. Ordinary notes, attachments and note metadata are readable by anyone with repository access.</string>
+    <string name="github_repository">Repository (owner/repo)</string>
+    <string name="github_branch">Branch</string>
+    <string name="github_token">Personal access token</string>
+    <string name="github_token_hint">Use a fine-grained token limited to this repository with read and write access to Contents.</string>
+    <string name="github_token_saved">Leave blank to keep the saved token.</string>
+    <string name="github_invalid_repository">Enter owner/repo without a URL.</string>
+    <string name="github_invalid_branch">Enter an existing branch name, such as main.</string>
+    <string name="github_missing_token">Enter a personal access token.</string>
+    <string name="github_token_unavailable">Cannot access encrypted credentials on this device.</string>
+    <string name="github_test_connection">Test connection (read only)</string>
+    <string name="github_sync_now">Sync both ways now</string>
+    <string name="github_auto_sync_hint">Sync after edits and periodically in the background. This uses data and GitHub API requests.</string>
+    <string name="github_clear_token">Clear token and disable GitHub Sync</string>
+    <string name="github_token_cleared">Token removed from this device</string>
     <string name="behaviour">Behaviour</string>
     <string name="biometric_backup_advice">It is advised to export a full backup of all notes before dis-/enabling biometric lock, in case the encryption via biometric lock fails</string>
     <string name="biometric_lock">Lock app with device biometric or PIN</string>
@@ -349,6 +373,7 @@
     <string name="notally" translatable="false">Notally</string>
     <string name="note">Note</string>
     <string name="note_text_too_long_truncated">Text too long, truncated to %1$d characters</string>
+    <string name="markdown_length_limit">Cannot add formatting. The note would exceed %1$d characters.</string>
     <string name="note_too_big_truncating">Note is too big to save, it was truncated to %1$s characters (was: %2$s)</string>
     <string name="notes">Notes</string>
     <plurals name="notes">
@@ -518,12 +543,12 @@
     <string name="compress_images_message">开启后，插入的图片若超过 1MB 会自动压缩到 1MB 以内，避免 web 端同步缓慢或失败。压缩会按图片内容自动选择格式：透明或文字截图类走无损压缩，照片类重新编码为高质量 JPEG，观感基本无差别（并非字节级无损）。仅对新插入的图片生效，已有图片不受影响。</string>
 
     <!-- 压缩已有图片（一次性批量） -->
-    <string name="compress_existing_images_title">压缩已有图片</string>
-    <string name="compress_existing_images_message">把此开关拨到「是」后，会对所有大于 1MB 的已有笔记图片做一次批量压缩，避免 web 端同步缓慢或失败。压缩逻辑与「插入图片时压缩」一致（按内容自动选格式，并非字节级无损）。处理中请耐心等待，进度会显示在顶部灵动岛；完成后会自动触发一次同步覆盖云端的大图，无需手动上传，开关保持开启即可。</string>
-    <string name="compress_existing_confirm">将压缩所有大于 1MB 的已有笔记图片，可能耗时较久，且会改动图片文件。是否继续？</string>
-    <string name="compress_existing_progress">正在压缩已有图片 %1$d/%2$d</string>
-    <string name="compress_existing_done">已压缩 %1$d 张已有图片</string>
-    <string name="compress_existing_none">没有需要压缩的已有图片</string>
+    <string name="compress_existing_images_title">Compress existing images</string>
+    <string name="compress_existing_images_message">Turn this on to compress eligible local images over 1 MB once. Encrypted notes are skipped. Images in use by an editor, draft, selection or pending undo are skipped too. To retry, save your drafts, close the editors, clear the selection and wait for the undo message to disappear. Then turn this off and on again. Changes sync after compression only if automatic sync is enabled.</string>
+    <string name="compress_existing_confirm">Compression replaces the original images and may reduce quality. Continue?</string>
+    <string name="compress_existing_progress">Compressing images %1$d/%2$d</string>
+    <string name="compress_existing_done">Images compressed: %1$d</string>
+    <string name="compress_existing_none">No images were compressed this time</string>
     <string name="note_recovery_password_title">Content encryption</string>
     <string name="note_recovery_password_message">Set a recovery password so this note can be opened on another device. It is not stored and cannot be recovered if lost.</string>
     <string name="note_recovery_password_hint">Recovery password</string>
@@ -572,6 +597,7 @@
     <string name="discard_changes">Discard</string>
     <string name="agent_api_title">Local Agent API</string>
     <string name="agent_api_token">Paired token</string>
+    <string name="agent_api_copy_token">Copy token</string>
     <string name="agent_api_host">Bind address</string>
     <string name="agent_api_host_hint">127.0.0.1 = this device only; 0.0.0.0 = all interfaces (LAN). Token authentication is always required.</string>
     <string name="agent_api_host_invalid">Enter a valid IP address or 0.0.0.0.</string>

@@ -32,7 +32,8 @@ class LinkMovementMethod(
     override fun onTouchEvent(textView: TextView, text: Spannable, event: MotionEvent): Boolean {
         textView.autoLinkMask = 0
 
-        val linkSpanUnderTouch = findLinkSpanUnderTouch(textView, text, event)
+        val linkSpanUnderTouch =
+            if (textView.linksClickable) findLinkSpanUnderTouch(textView, text, event) else null
         val imageSpanUnderTouch =
             if (onImageClick != null) {
                 findImageSpanUnderTouch(textView, text, event)

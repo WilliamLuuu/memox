@@ -247,7 +247,7 @@ class NoteActionHandler(
             EditAction.DELETE -> delete()
             EditAction.DELETE_FOREVER -> deleteForever()
             EditAction.RESTORE -> restore()
-            EditAction.LOCK_NOTE -> toggleNoteLock()
+            EditAction.LOCK_NOTE -> activity.lifecycleScope.launch { toggleNoteLock() }
             EditAction.ATTACH_FILE -> attachFiles()
             EditAction.LINK_NOTE -> addNoteLink()
         }
@@ -258,8 +258,15 @@ class NoteActionHandler(
         activity.bindPinned()
     }
 
-    private fun toggleNoteLock() {
+    private suspend fun toggleNoteLock() {
         if (!notallyModel.locked) {
+            val noteId = notallyModel.id
+            val pending = notallyModel.hasPendingAttachments()
+            if (notallyModel.id != noteId || notallyModel.locked) return
+            if (pending) {
+                activity.showToast(R.string.sync_need_local_attachments)
+                return
+            }
             // Locking the note: check if device has secure lock screen
             val keyguardManager =
                 activity.getSystemService(Activity.KEYGUARD_SERVICE)

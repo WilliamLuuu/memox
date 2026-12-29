@@ -75,9 +75,7 @@
                 android:layout_height="wrap_content"
                 android:focusable="false"
                 android:focusableInTouchMode="false"
-                android:orientation="vertical"
-                android:paddingBottom="?attr/actionBarSize"
-                >
+                android:orientation="vertical">
 
                 <androidx.constraintlayout.widget.ConstraintLayout
                     android:id="@+id/ImageLayout"
@@ -295,7 +293,13 @@
                     android:overScrollMode="never"
                     app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager" />
 
-
+                <!-- Keep the bottom clearance on long notes and fill the viewport on short ones. -->
+                <View
+                    android:id="@+id/BodyEndSpace"
+                    android:layout_width="match_parent"
+                    android:layout_height="?attr/actionBarSize"
+                    android:layout_weight="1"
+                    android:importantForAccessibility="no" />
             </LinearLayout>
 
         </me.zhanghai.android.fastscroll.FastScrollNestedScrollView>

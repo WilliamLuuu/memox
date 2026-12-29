@@ -25,7 +25,7 @@ memoX 内置一个带版本的 HTTP API，供桌面 MCP adapter、脚本或其�
 Authorization: Bearer <token>
 ```
 
-- 令牌在首次开启 API 时生成，保存在加密偏好 `agentApiToken` 中；设置页弹窗会显示。
+- 首次开启 API 时会生成令牌，保存在加密偏好 `agentApiToken` 中。设置页弹窗显示令牌和地址，点击“复制令牌”只复制令牌。请勿将令牌发给他人。
 - 令牌错误返回 `401`，响应体为 `{"error":"unauthorized"}`。
 - 只读操作不需要额外头；读取加密笔记正文时需额外传 `X-Memox-Recovery: <归档密码>`。
 
@@ -36,7 +36,7 @@ Authorization: Bearer <token>
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/v1/status` | 版本、同步状态、笔记总数 |
-| `POST` | `/v1/sync` | 立即触发一次 WebDAV/OneDrive 同步 |
+| `POST` | `/v1/sync` | 请求当前启用自动同步的 WebDAV、OneDrive 或 GitHub 服务执行同步。`started` 表示是否已排队，关闭自动同步时为 `false`。 |
 | `GET` | `/v1/notes` | 列出笔记；支持 `query`、`label`、`from`、`to`、`offset`、`limit`（1–200，默认 50）、`trash=true` |
 | `GET` | `/v1/notes/{uuid}` | 读取单条笔记，含正文 |
 | `POST` | `/v1/notes` | 新建笔记（`title`、`body`、`labels`、`format`=`RICH_TEXT`/`MARKDOWN`） |

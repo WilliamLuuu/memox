@@ -79,10 +79,6 @@ object ImageCompressor {
     /** 压缩结果：新的 mime 与文件扩展名（两者必须与 [mimeTypeToFileExtension] 保持一致）。 */
     data class Result(val mimeType: String, val extension: String)
 
-    /**
-     * [compressFile] 的返回：压缩成功后文件的最终文件名（若换了容器格式则为新名字）、mime 与扩展名。
-     * 调用方据此更新数据库里的附件记录（[FileAttachment.localName] / [FileAttachment.mimeType]）。
-     */
     data class CompressedFile(val localName: String, val mimeType: String, val extension: String)
 
     /**
@@ -106,37 +102,21 @@ object ImageCompressor {
         return Result(encoded.mimeType, encoded.extension)
     }
 
-    /**
-     * 压缩一条**已存在的笔记图片附件**：就地覆盖；若压缩后换了容器格式（如 PNG→WebP）则自动用新
-     * 扩展名另存并删除旧文件，返回最终的 [CompressedFile]（含新文件名）。
-     *
-     * 与 [compress] 的区别：[compress] 只把字节写回同一个 [source] 文件、由调用方决定是否改名；这里因为
-     * 要回写数据库，必须自己把「换格式→改名」封装好，调用方直接拿 [CompressedFile.localName] 去更新
-     * [FileAttachment] 即可。
-     *
-     * @return 压缩成功且结果比原文件更小则返回 [CompressedFile]；否则返回 `null`（原文件保持不变）。
-     */
+    /** 已同步的文件名代表不可变内容。即使编码格式相同也另存，原图由调用方在数据库提交后清理。 */
     fun compressFile(
         file: File,
         sourceMimeType: String,
         thresholdBytes: Long = THRESHOLD_BYTES,
     ): CompressedFile? {
         val encoded = tryEncode(file, sourceMimeType, thresholdBytes) ?: return null
-        val currentExt = file.extension.lowercase()
-        if (encoded.extension == currentExt) {
-            file.writeBytes(encoded.bytes)
-            Log.d(TAG, "Compressed existing '${file.name}' in-place as ${encoded.mimeType}")
-            return CompressedFile(file.name, encoded.mimeType, encoded.extension)
-        }
-        // 换了格式：用新名字另存，删旧文件。
         val newName = "${UUID.randomUUID()}.${encoded.extension}"
-        val newFile = File(file.parent, newName)
-        newFile.writeBytes(encoded.bytes)
-        file.delete()
-        Log.d(
-            TAG,
-            "Compressed existing '${file.name}' -> '$newName' as ${encoded.mimeType}",
-        )
+        val output = File(file.parent, newName)
+        try {
+            output.writeBytes(encoded.bytes)
+        } catch (error: java.io.IOException) {
+            output.delete()
+            throw error
+        }
         return CompressedFile(newName, encoded.mimeType, encoded.extension)
     }
 
@@ -156,7 +136,12 @@ object ImageCompressor {
         // WebP 源本身也已经足够小，直接跳过。
         if (sourceMimeType == MIME_TYPE_WEBP) return null
 
-        val decoded = decodeWithOomGuard(source) ?: return null
+        val decoded = try {
+            decodeWithOomGuard(source)
+        } catch (e: java.io.IOException) {
+            Log.w(TAG, "Cannot read image for compression", e)
+            null
+        } ?: return null
         var bitmap: Bitmap = decoded
         try {
             bitmap = applyExifRotation(source, decoded)
@@ -313,7 +298,7 @@ object ImageCompressor {
      */
     private fun decodeWithOomGuard(file: File): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, bounds)
+        file.inputStream().use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         val pixels = bounds.outWidth.toLong() * bounds.outHeight
@@ -328,7 +313,7 @@ object ImageCompressor {
                         inPreferredConfig = Bitmap.Config.ARGB_8888
                     }
                 // decode 返回 null 属于「文件不是可解码的图片」，重试没有意义。
-                return BitmapFactory.decodeFile(file.path, options)
+                return file.inputStream().use { BitmapFactory.decodeStream(it, null, options) }
             } catch (e: OutOfMemoryError) {
                 Log.w(TAG, "Decode OOM at inSampleSize=$sampleSize, retrying smaller", e)
                 sampleSize *= 2

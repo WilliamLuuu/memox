@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="history_title">GitHub note history</string>
+    <string name="history_search">Search by title or note ID</string>
+    <string name="history_loading">Loading…</string>
+    <string name="history_loading_copy">Saving the note and its attachments…</string>
+    <string name="history_no_notes">No matching notes or deletion records on this device.</string>
+    <string name="history_untitled">Untitled note</string>
+    <string name="history_deleted">Deleted · %1$s</string>
+    <string name="history_locked">Protected note</string>
+    <string name="history_protected">Locked and encrypted notes cannot be previewed or copied here. An encrypted copy needs a new key envelope, which history cannot create safely.</string>
+    <string name="history_no_versions">No versions found on this branch.</string>
+    <string name="history_end">No older versions.</string>
+    <string name="history_more">Load older versions</string>
+    <string name="history_removed">This commit deleted the note. Select an earlier version.</string>
+    <string name="history_preview_info">%1$s · Attachments: %2$d</string>
+    <string name="history_markdown">Markdown source</string>
+    <string name="history_text">Note text</string>
+    <string name="history_make_copy">Restore as a copy</string>
+    <string name="history_warning">Save this version and its attachments as a new note? Current edits will stay intact. Reminders and pins will be skipped. The copy follows your sync settings.</string>
+    <string name="history_confirm_copy">Save new copy</string>
+    <string name="history_copy_title">Restored · %1$s</string>
+    <string name="history_saved">Copy saved to Notes.</string>
+    <string name="history_target_changed">GitHub sync is off or the account, repository or branch changed. Check your settings and reopen history.</string>
+    <string name="history_error">Could not load history. Check your connection and access to the private repository, then try again.</string>
+    <string name="history_copy_error">Could not save this version. Check your connection, available space and the original attachments before trying again.</string>
+</resources>

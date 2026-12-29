@@ -43,7 +43,7 @@ adb forward tcp:47823 tcp:47823
 | `memox_create_note` | 新建普通笔记（`RICH_TEXT` / `MARKDOWN`） |
 | `memox_update_note` | 按 `expected_version` 更新，过期返回 409 |
 | `memox_trash_note` | 移入回收站；永久删除受保护笔记会被拒绝 |
-| `memox_sync` | 触发已配置的 WebDAV / OneDrive 同步 |
+| `memox_sync` | 请求当前已开启自动同步的 WebDAV、OneDrive 或 GitHub 服务执行同步 |
 | `memox_status` | 查询同步状态与笔记数量 |
 
 写操作支持 `Idempotency-Key`（adapter 串行执行，重复请求不会重复写）。受保护笔记的正文只在提供恢复密码时于内存中短暂解密，不会被写入桌面文件或日志。

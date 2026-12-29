@@ -145,7 +145,7 @@ class AgentApiServer(private val context: ContextWrapper) {
     // HTTP plumbing
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun handle(socket: Socket) {
+    internal suspend fun handle(socket: Socket) {
         socket.use { client ->
             client.soTimeout = REQUEST_DEADLINE_MS.toInt()
             val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
@@ -327,8 +327,7 @@ class AgentApiServer(private val context: ContextWrapper) {
                         .put("notes", dao.getAllForSync().size),
                 )
             method == "POST" && path == "/v1/sync" -> {
-                SyncRouter.syncNow(context)
-                wrapped(200, JSONObject().put("started", true))
+                wrapped(200, JSONObject().put("started", SyncRouter.syncNow(context)))
             }
             method == "GET" && path == "/v1/notes" -> wrapped(200, listNotes(dao, query))
             method == "GET" && path.startsWith("/v1/notes/") -> {
