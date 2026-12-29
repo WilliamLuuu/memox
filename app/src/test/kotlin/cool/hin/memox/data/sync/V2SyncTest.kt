@@ -14,6 +14,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.model.FileLoader
 import cool.hin.memox.data.MemoXDatabase
+import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.data.model.Folder
@@ -24,6 +25,7 @@ import cool.hin.memox.data.model.ProtectedPayload
 import cool.hin.memox.data.model.EncryptedAttachment
 import cool.hin.memox.data.note.EditorImages
 import cool.hin.memox.data.note.NoteDraftStore
+import cool.hin.memox.data.note.purgeTrash
 import cool.hin.memox.data.security.SecuritySession
 import cool.hin.memox.data.sync.webdav.WebDavClient
 import cool.hin.memox.data.model.Type
@@ -32,6 +34,8 @@ import cool.hin.memox.presentation.view.misc.NotNullLiveData
 import cool.hin.memox.presentation.viewmodel.BaseNoteModel
 import cool.hin.memox.presentation.viewmodel.MemoXModel
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
+import cool.hin.memox.utils.getCurrentAudioDirectory
+import cool.hin.memox.utils.removeOldDeletedNotes
 import cool.hin.memox.utils.getCurrentFilesDirectory
 import cool.hin.memox.utils.getCurrentImagesDirectory
 import cool.hin.memox.utils.compressNoteImages
@@ -39,6 +43,7 @@ import cool.hin.memox.utils.PinnedNotificationManager
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -286,13 +291,7 @@ class V2SyncTest {
             model.body.append(undo).append("saved after undo")
             model.syncImagesFromBody()
             // The incremental image save resumes on Android's main looper after the Room write.
-            val writes = model.viewModelScope.coroutineContext.job.children.toList()
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (writes.any { !it.isCompleted } && System.nanoTime() < end) {
-                shadowOf(Looper.getMainLooper()).idle()
-                Thread.yield()
-            }
-            assertTrue(writes.all { it.isCompleted && !it.isCancelled })
+            awaitWrites(model)
             assertEquals(listOf(image), notes.get(id)!!.images)
             model.saveNote()
             assertEquals(listOf(image), notes.get(id)!!.images)
@@ -809,6 +808,184 @@ class V2SyncTest {
         sync()
         assertEquals("from server", notes.getByUuid(uuid(1))!!.body)
         assertEquals(1, notes.count())
+    }
+
+    private fun awaitWrites(model: androidx.lifecycle.ViewModel) {
+        val writes = model.viewModelScope.coroutineContext.job.children.toList()
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        try {
+            while (writes.any { !it.isCompleted } && System.nanoTime() < end) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.yield()
+            }
+            assertTrue(writes.all { it.isCompleted && !it.isCancelled })
+        } finally {
+            for (job in writes) if (!job.isCompleted) job.cancel()
+        }
+    }
+
+    private suspend fun withSharedAttachments(check: suspend (BaseNote, File, File) -> Unit) {
+        val file = app.getCurrentFilesDirectory().resolve("shared.bin").apply { writeText("document") }
+        val audio = app.getCurrentAudioDirectory().resolve("shared.m4a").apply { writeText("voice") }
+        val row = local(1).copy(
+            files = listOf(FileAttachment(file.name, "document.bin", "application/octet-stream")),
+            audios = listOf(Audio(audio.name, 100L, 10L)),
+        )
+        val id = notes.insert(row)
+        ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", NotNullLiveData(db))
+        try {
+            check(notes.get(id)!!, file, audio)
+        } finally {
+            ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
+        }
+    }
+
+    @Test fun deletingAConflictKeepsTheWinnersFilesUntilItsLastReferenceIsRemoved() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            sync()
+            val other = JSONObject(store.files.getValue(path(1)).bytes.decodeToString())
+                .put("body", "remote").put("version", 2)
+            notes.insert(row.copy(body = "local", version = 3))
+            store.seed(path(1), other.toString())
+            sync()
+            val conflict = notes.getAllForSync().single { it.uuid != row.uuid }
+            assertEquals(row.files, conflict.files)
+            assertEquals(row.audios, conflict.audios)
+            val model = BaseNoteModel(app)
+            model.actionMode.add(conflict.id, conflict)
+            model.deleteSelectedBaseNotes { false }
+            assertNull(notes.get(conflict.id))
+            assertEquals("local", notes.get(row.id)!!.body)
+            assertEquals("document", file.readText())
+            assertEquals("voice", audio.readText())
+            model.actionMode.add(row.id, row)
+            model.deleteSelectedBaseNotes { false }
+            assertFalse(file.exists())
+            assertFalse(audio.exists())
+        }
+    }
+
+    @Test fun cleaningTrashDuringUndoCannotRetireTheRestoredRecording() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            val other = notes.insert(local(2).copy(folder = Folder.DELETED, files = row.files, audios = row.audios))
+            val model = BaseNoteModel(app)
+            model.actionMode.add(row.id, row)
+            val start = CompletableDeferred<Unit>()
+            val purge = async(start = CoroutineStart.UNDISPATCHED) {
+                start.await()
+                app.purgeTrash()
+            }
+            model.deleteSelectedBaseNotes {
+                start.complete(Unit)
+                kotlinx.coroutines.yield()
+                assertFalse(purge.isCompleted)
+                true
+            }
+            assertEquals(1, purge.await())
+            assertNull(notes.get(other))
+            assertEquals(row.files, notes.get(row.id)!!.files)
+            assertEquals("document", file.readText())
+            assertEquals("voice", audio.readText())
+        }
+    }
+
+    @Test fun encryptedAndPlainAttachmentsWithTheSameLogicalNameUseSeparateFiles() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            val encrypted = file.resolveSibling("${file.name}.enc").apply { writeText("sealed") }
+            val id = notes.insert(local(2).copy(folder = Folder.DELETED, protection = NoteProtection.ENCRYPTED,
+                locked = true, files = row.files))
+            val model = BaseNoteModel(app)
+            model.actionMode.add(id, notes.get(id)!!)
+            model.deleteSelectedBaseNotes { false }
+            assertFalse(encrypted.exists())
+            assertEquals("document", file.readText())
+            assertEquals("voice", audio.readText())
+        }
+    }
+
+    @Test fun editingOneNotePreservesAnotherNotesReferencesByDirectoryAndLocalName() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            notes.insert(local(2).copy(folder = Folder.ARCHIVED,
+                files = listOf(row.files.single().copy(originalName = "renamed")),
+                audios = listOf(row.audios.single().copy(duration = 200L))))
+            val model = MemoXModel(app)
+            model.setState(row.id)
+            model.deleteFiles(ArrayList(row.files))
+            model.deleteAudio(row.audios.single())
+            awaitWrites(model)
+            assertTrue(notes.get(row.id)!!.files.isEmpty())
+            assertTrue(notes.get(row.id)!!.audios.isEmpty())
+            assertEquals("document", file.readText())
+            assertEquals("voice", audio.readText())
+        }
+    }
+
+    @Test fun deletingFromEditorPreservesFilesInTrashUntilPurgeCommits() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            val id = notes.insert(local(2).copy(folder = Folder.DELETED, files = row.files, audios = row.audios))
+            val prefs = MemoXPreferences.getInstance(app)
+            val old = prefs.autoRemoveDeletedNotesAfterDays.value
+            try {
+                val editor = MemoXModel(app)
+                editor.setState(row.id)
+                editor.deleteBaseNote()
+                assertNull(notes.get(row.id))
+                assertEquals("document", file.readText())
+                assertEquals("voice", audio.readText())
+                prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = true, autoSync = false)
+                prefs.autoRemoveDeletedNotesAfterDays.save(1)
+                shadowOf(Looper.getMainLooper()).idle()
+                db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_purge BEFORE DELETE ON BaseNote
+                    BEGIN SELECT RAISE(ABORT, 'rejected'); END""")
+                assertEquals(androidx.work.ListenableWorker.Result.failure(), app.removeOldDeletedNotes())
+                assertNotNull(notes.get(id))
+                assertNull(tombstones.get(uuid(2)))
+                assertEquals("document", file.readText())
+                assertEquals("voice", audio.readText())
+                db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_purge")
+                assertEquals(androidx.work.ListenableWorker.Result.success(), app.removeOldDeletedNotes())
+                assertNull(notes.get(id))
+                assertTrue(tombstones.get(uuid(2))!!.pendingRemote)
+                assertFalse(file.exists())
+                assertFalse(audio.exists())
+            } finally {
+                prefs.configureSync(MemoXPreferences.PROVIDER_WEBDAV, enabled = false, autoSync = false)
+                prefs.autoRemoveDeletedNotesAfterDays.save(old)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+        }
+    }
+
+    @Test fun manualAndScheduledTrashCleanupPreserveSharedBytesAndRetireUniqueOnes() = runBlocking {
+        withSharedAttachments { row, file, audio ->
+            val prefs = MemoXPreferences.getInstance(app)
+            val old = prefs.autoRemoveDeletedNotesAfterDays.value
+            try {
+                prefs.autoRemoveDeletedNotesAfterDays.save(1)
+                shadowOf(Looper.getMainLooper()).idle()
+                val image = app.getCurrentImagesDirectory().resolve(file.name).apply { writeText("photo") }
+                val trash = local(2).copy(folder = Folder.DELETED, files = row.files, audios = row.audios,
+                    images = listOf(FileAttachment(image.name, "photo.png", "image/png")))
+                val id = notes.insert(trash)
+                app.removeOldDeletedNotes()
+                assertNull(notes.get(id))
+                assertFalse(image.exists())
+                assertEquals("document", file.readText())
+                assertEquals("voice", audio.readText())
+                val second = notes.insert(trash.copy(images = emptyList(), modifiedTimestamp = System.currentTimeMillis()))
+                app.removeOldDeletedNotes()
+                assertNotNull(notes.get(second))
+                val model = BaseNoteModel(app)
+                model.deleteAllTrashedBaseNotes()
+                awaitWrites(model)
+                assertNull(notes.get(second))
+                assertEquals("document", file.readText())
+                assertEquals("voice", audio.readText())
+            } finally {
+                prefs.autoRemoveDeletedNotesAfterDays.save(old)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+        }
     }
 
     @Test fun deletingOneReferenceKeepsSharedFilesOnBothSides() = runBlocking {

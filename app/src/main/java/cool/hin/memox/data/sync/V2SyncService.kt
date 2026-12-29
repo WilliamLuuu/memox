@@ -41,7 +41,7 @@ internal class V2SyncService(
         // Acquire this before the writer. Compression and local editing can continue during undo.
         suspend fun <T> withStableDeletions(block: suspend () -> T): T = deletions.withLock { block() }
 
-        private suspend fun <T> withSyncWriter(block: suspend () -> T): T =
+        suspend fun <T> withSyncWriter(block: suspend () -> T): T =
             withStableDeletions { withWriter(block) }
 
         suspend fun <T> withWriter(block: suspend () -> T): T = withContext(Dispatchers.IO) {

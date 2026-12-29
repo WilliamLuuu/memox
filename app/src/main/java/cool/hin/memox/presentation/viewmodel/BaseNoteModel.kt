@@ -24,6 +24,7 @@ import cool.hin.memox.data.dao.BaseNoteDao
 import cool.hin.memox.data.dao.CommonDao
 import cool.hin.memox.data.note.ImageReferences
 import cool.hin.memox.data.note.deleteWithUndo
+import cool.hin.memox.data.note.purgeTrash
 import cool.hin.memox.data.sync.SyncRouter
 import cool.hin.memox.data.sync.SyncStatus
 import cool.hin.memox.data.dao.FolderDao
@@ -34,12 +35,8 @@ import cool.hin.memox.data.imports.ImportException
 import cool.hin.memox.data.imports.ImportProgress
 import cool.hin.memox.data.imports.ImportSource
 import cool.hin.memox.data.imports.NotesImporter
-import cool.hin.memox.data.model.Attachment
-import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.Content
-import cool.hin.memox.data.model.Converters
-import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.data.model.Folder
 import cool.hin.memox.data.model.Header
 import cool.hin.memox.data.model.Item
@@ -784,8 +781,10 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
                 }
             noteReminders.forEach { app.cancelPinAndReminders(it.id, it.reminders) }
             val deletedNotes = deleteBaseNotes(ids)
-            app.deleteAttachments(deletedNotes)
-            withContext(Dispatchers.IO) { labelDao.deleteAll() }
+            withContext(Dispatchers.IO) {
+                app.deleteAttachments(deletedNotes)
+                labelDao.deleteAll()
+            }
             savePreference(preferences.startView, START_VIEW_DEFAULT)
             app.showToast(R.string.cleared_data)
         }
@@ -806,34 +805,7 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteAllTrashedBaseNotes() {
-        viewModelScope.launch {
-            val ids: LongArray
-            val images = ArrayList<FileAttachment>()
-            val files = ArrayList<FileAttachment>()
-            val audios = ArrayList<Audio>()
-            val notes: List<BaseNote>
-            withContext(Dispatchers.IO) {
-                ids = baseNoteDao.getDeletedNoteIds()
-                notes = baseNoteDao.getByIds(ids)
-                val imageStrings = baseNoteDao.getDeletedNoteImages()
-                val fileStrings = baseNoteDao.getDeletedNoteFiles()
-                val audioStrings = baseNoteDao.getDeletedNoteAudios()
-                imageStrings.flatMapTo(images) { json -> Converters.jsonToFiles(json) }
-                fileStrings.flatMapTo(files) { json -> Converters.jsonToFiles(json) }
-                audioStrings.flatMapTo(audios) { json -> Converters.jsonToAudios(json) }
-            }
-            // Delete from the active sync provider (records tombstones) before deleting locally,
-            // otherwise a manual sync would re-download the remote copies
-            try {
-                SyncRouter.deleteRemoteNotes(app, notes)
-            } catch (_: Exception) {}
-            withContext(Dispatchers.IO) { baseNoteDao.deleteFrom(Folder.DELETED) }
-            val attachments = ArrayList<Attachment>(images.size + files.size + audios.size)
-            attachments.addAll(images)
-            attachments.addAll(files)
-            attachments.addAll(audios)
-            withContext(Dispatchers.IO) { app.deleteAttachments(attachments, ids) }
-        }
+        viewModelScope.launch { app.purgeTrash() }
     }
 
     suspend fun duplicateNote(note: BaseNote) = duplicateNotes(listOf(note)).first()

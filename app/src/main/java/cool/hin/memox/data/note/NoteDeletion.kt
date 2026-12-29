@@ -18,6 +18,30 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+/** An outstanding undo can still reclaim files even though its note is temporarily absent. */
+internal suspend fun Application.purgeTrash(before: Long? = null): Int = V2SyncService.withSyncWriter {
+    val db = MemoXDatabase.getDatabase(this, false).value
+    val dao = db.getBaseNoteDao()
+    val sync = SyncJournal.active(this) != PROVIDER_NONE
+    currentCoroutineContext().ensureActive()
+    withContext(NonCancellable) {
+        val removed = db.withTransaction {
+            val rows = dao.getTrash(before)
+            if (rows.isNotEmpty()) {
+                if (sync) db.getTombstoneDao().record(rows, System.currentTimeMillis())
+                dao.purgeTrash(before)
+            }
+            rows
+        }
+        if (removed.isNotEmpty()) {
+            cancelPinAndReminders(removed)
+            deleteAttachments(removed)
+            if (sync) SyncRouter.syncNow(this@purgeTrash)
+        }
+        removed.size
+    }
+}
+
 /** Never restore a recycler snapshot. The image list can change before the card is rebound. */
 internal suspend fun Application.deleteWithUndo(
     selected: Map<Long, String>,
@@ -74,16 +98,7 @@ internal suspend fun Application.deleteWithUndo(
                     pinAndScheduleReminders(restored)
                 } else {
                     pending.close()
-                    val busy = ImageReferences.snapshot()
-                    if (removed.any { it.images.isNotEmpty() }) {
-                        val rows = dao.getNoteImages()
-                        NoteDraftStore.retainImages(this@deleteWithUndo, rows, busy)
-                        for (row in rows) row.images.mapTo(busy) { it.localName }
-                    }
-                    val unused = removed.map { note ->
-                        note.copy(images = note.images.filterNot { it.localName in busy })
-                    }
-                    deleteAttachments(unused, progress)
+                    deleteAttachments(removed, progress)
                     if (deletedAt != null) SyncRouter.syncNow(this@deleteWithUndo)
                 }
             }

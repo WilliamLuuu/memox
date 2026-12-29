@@ -3,6 +3,7 @@ package cool.hin.memox.data.dao
 import android.content.ContextWrapper
 import androidx.lifecycle.LiveData
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -29,6 +30,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 data class NoteIdReminder(val id: Long, val reminders: List<Reminder>)
+
+data class NoteAttachments(
+    @Embedded val note: NoteImages,
+    val files: List<FileAttachment>,
+    val audios: List<Audio>,
+)
 
 data class NoteImages(
     val id: Long,
@@ -139,7 +146,8 @@ interface BaseNoteDao {
 
     @Query("DELETE FROM BaseNote WHERE id IN (:ids)") suspend fun delete(ids: LongArray)
 
-    @Query("DELETE FROM BaseNote WHERE folder = :folder") suspend fun deleteFrom(folder: Folder)
+    @Query("DELETE FROM BaseNote WHERE folder = 'DELETED' AND (:before IS NULL OR modifiedTimestamp < :before)")
+    suspend fun purgeTrash(before: Long?)
 
     @Query("SELECT * FROM BaseNote WHERE folder = :folder ORDER BY pinned DESC, timestamp DESC")
     fun getFrom(folder: Folder): LiveData<List<BaseNote>>
@@ -178,20 +186,9 @@ interface BaseNoteDao {
 
     @Query("SELECT images FROM BaseNote WHERE id = :id") fun getImages(id: Long): String
 
-    @Query("SELECT images FROM BaseNote WHERE id IN (:ids)")
-    fun getImages(ids: LongArray): List<String>
-
-    @Query("SELECT files FROM BaseNote WHERE id IN (:ids)")
-    fun getFiles(ids: LongArray): List<String>
-
-    @Query("SELECT audios FROM BaseNote WHERE id IN (:ids)")
-    fun getAudios(ids: LongArray): List<String>
-
-    @Query("SELECT images FROM BaseNote") fun getAllImages(): List<String>
-
-    @Query("SELECT files FROM BaseNote") fun getAllFiles(): List<String>
-
-    @Query("SELECT audios FROM BaseNote") fun getAllAudios(): List<String>
+    @Query("SELECT id, uuid, modifiedTimestamp, images, files, audios, protection FROM BaseNote " +
+        "WHERE images != '[]' OR files != '[]' OR audios != '[]'")
+    fun getAttachmentReferences(): List<NoteAttachments>
 
     @Query("SELECT id, reminders FROM BaseNote WHERE reminders IS NOT NULL AND reminders != '[]'")
     suspend fun getAllReminders(): List<NoteIdReminder>
@@ -213,20 +210,8 @@ interface BaseNoteDao {
     )
     fun getAllBaseNotesWithReminders(): LiveData<List<BaseNote>>
 
-    @Query("SELECT id FROM BaseNote WHERE folder = 'DELETED'")
-    suspend fun getDeletedNoteIds(): LongArray
-
-    @Query("SELECT id FROM BaseNote WHERE folder = 'DELETED' AND modifiedTimestamp < :before")
-    suspend fun getDeletedNoteIdsOlderThan(before: Long): LongArray
-
-    @Query("SELECT images FROM BaseNote WHERE folder = 'DELETED'")
-    suspend fun getDeletedNoteImages(): List<String>
-
-    @Query("SELECT files FROM BaseNote WHERE folder = 'DELETED'")
-    suspend fun getDeletedNoteFiles(): List<String>
-
-    @Query("SELECT audios FROM BaseNote WHERE folder = 'DELETED'")
-    suspend fun getDeletedNoteAudios(): List<String>
+    @Query("SELECT * FROM BaseNote WHERE folder = 'DELETED' AND (:before IS NULL OR modifiedTimestamp < :before)")
+    suspend fun getTrash(before: Long?): List<BaseNote>
 
     @Query("UPDATE BaseNote SET folder = :folder WHERE id IN (:ids)")
     suspend fun move(ids: LongArray, folder: Folder)

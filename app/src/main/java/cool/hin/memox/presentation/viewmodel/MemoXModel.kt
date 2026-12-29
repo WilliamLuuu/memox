@@ -41,6 +41,7 @@ import cool.hin.memox.data.model.copy
 import cool.hin.memox.data.model.deepCopy
 import cool.hin.memox.data.sync.DeferredAttachments
 import cool.hin.memox.data.sync.SyncRouter
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.data.sync.missingFiles
 import cool.hin.memox.data.security.NoteCrypto
 import cool.hin.memox.presentation.InlineImageReference
@@ -200,7 +201,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
             copy.remove(audio)
             audios.value = copy
             updateAudios()
-            withContext(Dispatchers.IO) { app.deleteAttachments(arrayListOf(audio)) }
+            V2SyncService.withSyncWriter { app.deleteAttachments(audios = listOf(audio)) }
         }
     }
 
@@ -287,7 +288,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
             copy.removeAll(list)
             images.value = copy
             updateImages()
-            withContext(Dispatchers.IO) { app.deleteAttachments(list) }
+            V2SyncService.withSyncWriter { app.deleteAttachments(images = list) }
             SyncRouter.syncNow(app)
         }
     }
@@ -298,7 +299,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
             copy.removeAll(list)
             files.value = copy
             updateFiles()
-            withContext(Dispatchers.IO) { app.deleteAttachments(list) }
+            V2SyncService.withSyncWriter { app.deleteAttachments(files = list) }
             SyncRouter.syncNow(app)
         }
     }
@@ -551,10 +552,11 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
             } catch (_: Exception) {}
         }
         withContext(Dispatchers.IO) { baseNoteDao.delete(id) }
-        WidgetProvider.sendBroadcast(app, longArrayOf(id))
-        val attachments = ArrayList(images.value + files.value + audios.value)
-        if (attachments.isNotEmpty()) {
-            withContext(Dispatchers.IO) { app.deleteAttachments(attachments) }
+        editorImages.close()
+        if (note.images.isEmpty() && note.files.isEmpty() && note.audios.isEmpty()) {
+            WidgetProvider.sendBroadcast(app, longArrayOf(id))
+        } else {
+            V2SyncService.withSyncWriter { app.deleteAttachments(listOf(note)) }
         }
     }
 
