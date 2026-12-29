@@ -3,9 +3,15 @@ package cool.hin.memox.data.sync
 import android.app.Application
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.os.Looper
 import java.io.File
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.bumptech.glide.Glide
+import com.bumptech.glide.load.model.FileLoader
 import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.model.BaseNote
 import cool.hin.memox.data.model.FileAttachment
@@ -15,14 +21,22 @@ import cool.hin.memox.data.model.NoteTombstone
 import cool.hin.memox.data.model.NoteProtection
 import cool.hin.memox.data.model.ProtectedPayload
 import cool.hin.memox.data.model.EncryptedAttachment
+import cool.hin.memox.data.note.EditorImages
+import cool.hin.memox.data.note.NoteDraftStore
 import cool.hin.memox.data.security.SecuritySession
 import cool.hin.memox.data.sync.webdav.WebDavClient
 import cool.hin.memox.data.model.Type
+import cool.hin.memox.presentation.IMAGE_PLACEHOLDER
+import cool.hin.memox.presentation.view.misc.NotNullLiveData
+import cool.hin.memox.presentation.viewmodel.MemoXModel
 import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences
 import cool.hin.memox.utils.getCurrentFilesDirectory
 import cool.hin.memox.utils.getCurrentImagesDirectory
 import cool.hin.memox.utils.compressNoteImages
 import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -34,8 +48,10 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -185,7 +201,7 @@ class V2SyncTest {
         notes.insert(local(2).copy(folder = Folder.DELETED, images = listOf(image.copy(originalName = "other.jpg"))))
         sync()
         store.resetCounts()
-        assertEquals(1, db.compressNoteImages(photo.parentFile!!))
+        assertEquals(1, db.compressNoteImages(app))
         val row = notes.getByUuid(uuid(1))!!
         val compressed = row.images.first()
         assertNotEquals(photo.name, compressed.localName)
@@ -213,18 +229,120 @@ class V2SyncTest {
         val bytes = photo.readBytes()
         val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
         notes.insert(local(1).copy(protection = NoteProtection.ENCRYPTED, locked = true, images = listOf(image)))
-        assertEquals(0, db.compressNoteImages(photo.parentFile!!))
+        assertEquals(0, db.compressNoteImages(app))
         notes.insert(local(2).copy(images = listOf(image)))
         val error = runCatching {
-            db.compressNoteImages(photo.parentFile!!) { done, _ -> if (done == 1) throw IOException("interrupted") }
+            db.compressNoteImages(app) { done, _ -> if (done == 1) throw IOException("interrupted") }
         }.exceptionOrNull()
         assertTrue(error is IOException)
         assertArrayEquals(bytes, photo.readBytes())
         assertEquals(listOf(photo.name), photo.parentFile!!.list()!!.toList())
         assertEquals(listOf(image), notes.getByUuid(uuid(2))!!.images)
-        assertEquals(1, db.compressNoteImages(photo.parentFile!!))
+        assertEquals(1, db.compressNoteImages(app))
         assertEquals(listOf(image), notes.getByUuid(uuid(1))!!.images)
         assertArrayEquals(bytes, photo.readBytes())
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun editorOpeningDuringCompressionCanUndoAndSaveBeforeAnotherPass() = runBlocking {
+        val photo = largePhoto()
+        val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
+        val note = local(1).copy(body = "$IMAGE_PLACEHOLDER", images = listOf(image))
+        val id = notes.insert(note)
+        notes.insert(local(2).copy(images = listOf(image)))
+        ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", NotNullLiveData(db))
+        val first = ViewModelStore()
+        val second = ViewModelStore()
+        fun editor(store: ViewModelStore) = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(app))[MemoXModel::class.java]
+        try {
+            // Windows keeps Glide's default mapped JPEG locked until GC. Decode the same file
+            // with Glide's stream loader so immediate deletion is observable as it is on Android.
+            Glide.get(app).registry.prepend(File::class.java, InputStream::class.java, FileLoader.StreamFactory())
+            val model = editor(first)
+            val other = editor(second)
+            val count = db.compressNoteImages(app) { done, _ ->
+                if (done == 1) runBlocking {
+                    model.setState(id)
+                    other.setState(id)
+                    second.clear()
+                }
+            }
+            assertEquals(0, count)
+            assertEquals(listOf(image), model.images.value)
+            assertEquals(listOf(photo.name), photo.parentFile!!.list()!!.toList())
+            val undo = model.body.subSequence(0, 1)
+            model.body.clear()
+            model.images.value = emptyList()
+            model.title = "edited"
+            model.saveNote()
+            assertEquals(0, db.compressNoteImages(app))
+            model.body.append(undo).append("saved after undo")
+            model.syncImagesFromBody()
+            // The incremental image save resumes on Android's main looper after the Room write.
+            val writes = model.viewModelScope.coroutineContext.job.children.toList()
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (writes.any { !it.isCompleted } && System.nanoTime() < end) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.yield()
+            }
+            assertTrue(writes.all { it.isCompleted && !it.isCancelled })
+            assertEquals(listOf(image), notes.get(id)!!.images)
+            model.saveNote()
+            assertEquals(listOf(image), notes.get(id)!!.images)
+            assertTrue(photo.isFile)
+            first.clear()
+            assertEquals(1, db.compressNoteImages(app))
+            val stored = notes.get(id)!!
+            assertEquals("${IMAGE_PLACEHOLDER}saved after undo", stored.body)
+            assertEquals("edited", stored.title)
+            assertEquals(notes.getByUuid(uuid(2))!!.images, stored.images)
+            assertTrue(photo.resolveSibling(stored.images.single().localName).isFile)
+            assertFalse(photo.exists())
+        } finally {
+            first.clear()
+            second.clear()
+            ReflectionHelpers.setStaticField(MemoXDatabase::class.java, "instance", null)
+            Glide.tearDown()
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun closingEditorDoesNotReleaseAnImageBeforeTheLastWriteFinishes() = runBlocking {
+        val photo = largePhoto()
+        val images = listOf(FileAttachment(photo.name, "original.jpg", "image/jpeg"))
+        val id = notes.insert(local(1).copy(images = images))
+        val session = EditorImages()
+        session.write(images) {
+            session.close()
+            assertEquals(0, db.compressNoteImages(app))
+            notes.updateImages(id, images)
+        }
+        assertTrue(photo.isFile)
+        assertEquals(1, db.compressNoteImages(app))
+        assertTrue(photo.resolveSibling(notes.get(id)!!.images.single().localName).isFile)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun savedDraftKeepsSharedOriginalAndItsNewerBodyUntilResolved() = runBlocking {
+        val photo = largePhoto()
+        val image = FileAttachment(photo.name, "original.jpg", "image/jpeg")
+        notes.insert(local(1).copy(images = listOf(image)))
+        notes.insert(local(2).copy(images = listOf(image)))
+        try {
+            val count = db.compressNoteImages(app) { done, _ ->
+                if (done == 1) NoteDraftStore.save(app, uuid(1), "", "draft", emptyList(), listOf(image), emptyList(), emptyList())
+            }
+            assertEquals(0, count)
+            val draft = NoteDraftStore.load(app, uuid(1))!!
+            assertTrue(draft.modifiedAt > notes.getByUuid(uuid(1))!!.modifiedTimestamp)
+            assertEquals("draft", draft.body)
+            assertTrue(photo.resolveSibling(draft.images.single().localName).isFile)
+            assertEquals(listOf(image), notes.getByUuid(uuid(2))!!.images)
+        } finally {
+            NoteDraftStore.clear(app, uuid(1))
+        }
+        assertEquals(1, db.compressNoteImages(app))
+        assertFalse(photo.exists())
     }
 
     @Test fun deletionIsAcknowledgedOnlyAfterSuccessfulPublicationAndNotResent() = runBlocking {

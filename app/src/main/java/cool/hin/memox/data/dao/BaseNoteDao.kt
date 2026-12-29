@@ -30,7 +30,13 @@ import kotlinx.coroutines.flow.map
 
 data class NoteIdReminder(val id: Long, val reminders: List<Reminder>)
 
-data class NoteImages(val id: Long, val images: List<FileAttachment>, val protection: NoteProtection)
+data class NoteImages(
+    val id: Long,
+    val uuid: String,
+    val modifiedTimestamp: Long,
+    val images: List<FileAttachment>,
+    val protection: NoteProtection,
+)
 
 data class NoteReminder(
     val id: Long,
@@ -142,15 +148,13 @@ interface BaseNoteDao {
     suspend fun getAllNotes(): List<BaseNote>
 
     // Shared images may also be referenced by archived or trashed notes.
-    @Query("SELECT id, images, protection FROM BaseNote WHERE images != '[]'")
+    @Query("SELECT id, uuid, modifiedTimestamp, images, protection FROM BaseNote WHERE images != '[]'")
     suspend fun getNoteImages(): List<NoteImages>
 
     @Query(
         "SELECT * FROM BaseNote WHERE folder = 'NOTES' AND isPinnedToStatus = 1 ORDER BY timestamp DESC"
     )
     suspend fun getAllPinnedToStatusNotes(): List<BaseNote>
-
-    @Query("SELECT * FROM BaseNote") fun getAllAsync(): LiveData<List<BaseNote>>
 
     @Query("SELECT * FROM BaseNote") fun getAll(): List<BaseNote>
 

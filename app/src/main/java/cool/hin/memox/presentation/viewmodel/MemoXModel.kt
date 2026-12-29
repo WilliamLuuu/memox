@@ -18,10 +18,11 @@ import androidx.core.text.getSpans
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.bumptech.glide.Glide
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
-import cool.hin.memox.data.dao.BaseNoteDao
+import cool.hin.memox.data.note.EditorImages
 import cool.hin.memox.data.imports.txt.extractListItems
 import cool.hin.memox.data.imports.txt.findListSyntaxRegex
 import cool.hin.memox.data.model.Audio
@@ -58,7 +59,6 @@ import cool.hin.memox.presentation.viewmodel.preference.TextSizeSp
 import cool.hin.memox.presentation.viewmodel.progress.AddFilesProgress
 import cool.hin.memox.presentation.widget.WidgetProvider
 import cool.hin.memox.presentation.withoutImagePlaceholders
-import cool.hin.memox.utils.Cache
 import cool.hin.memox.utils.Event
 import cool.hin.memox.utils.FileError
 import cool.hin.memox.utils.backup.importAudio
@@ -127,7 +127,8 @@ internal suspend fun BaseNote.hasPendingAttachments(
 class MemoXModel(private val app: Application) : AndroidViewModel(app) {
 
     private val database = MemoXDatabase.getDatabase(app)
-    private lateinit var baseNoteDao: BaseNoteDao
+    private val baseNoteDao get() = database.value.getBaseNoteDao()
+    private val editorImages = EditorImages()
 
     val preferences = MemoXPreferences.getInstance(app)
     val textSize: TextSizeSp = preferences.textSizeNoteEditor.value
@@ -178,8 +179,9 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
 
     var originalNote: BaseNote? = null
 
-    init {
-        database.observeForever { baseNoteDao = it.getBaseNoteDao() }
+    override fun onCleared() {
+        editorImages.close()
+        super.onCleared()
     }
 
     fun addAudio() {
@@ -350,6 +352,8 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
 
     internal suspend fun reconcileAndAttachInlineImages() {
         if (type != Type.NOTE || images.value.isEmpty()) return
+        // A restored draft can add images absent from the persisted row.
+        editorImages.remember(images.value)
         val text = body
         val references = text.bindInlineImages(images.value)
         text.attachDownloadedImages(loadInlineImages(references))
@@ -389,7 +393,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
         val targetWidthPx = maxInlineImageWidthPx()
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            file.inputStream().use { BitmapFactory.decodeStream(it, null, bounds) }
             val originalWidth = bounds.outWidth.coerceAtLeast(1)
             val originalHeight = bounds.outHeight.coerceAtLeast(1)
             val targetHeightPx =
@@ -419,8 +423,12 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
         if (id != 0L) {
             isNewNote = false
 
-            val cachedNote = Cache.list.find { baseNote -> baseNote.id == id }
-            val storedNote = cachedNote ?: withContext(Dispatchers.IO) { baseNoteDao.get(id) }
+            // Read and reserve inside the same Room transaction as the compression cutover.
+            // An observer snapshot can still name a file that has already been retired.
+            val db = database.value
+            val storedNote = db.withTransaction {
+                db.getBaseNoteDao().get(id)?.also { editorImages.remember(it.images) }
+            }
             var baseNote = storedNote
             contentUnavailable = false
             if (storedNote != null && storedNote.protection == NoteProtection.ENCRYPTED) {
@@ -558,7 +566,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
     suspend fun saveNote(): Long {
         // Never overwrite a sealed payload we could not open: that would destroy the content.
         if (contentUnavailable) return id
-        return withContext(Dispatchers.IO) {
+        return editorImages.write(images.value) {
             val plain = getBaseNote()
             val original = originalNote
             // Decide the modification time from plaintext: sealing destroys the body/items and
@@ -606,7 +614,7 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
             // with the new payload's MAC.
             originalNote =
                 note.deepCopy().copy(body = plain.body, spans = plain.spans, items = plain.items)
-            return@withContext id
+            id
         }
     }
 
@@ -624,7 +632,9 @@ class MemoXModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun updateImages() {
-        withContext(Dispatchers.IO) { baseNoteDao.updateImages(id, images.value) }
+        val noteId = id
+        val snapshot = images.value
+        editorImages.write(snapshot) { baseNoteDao.updateImages(noteId, snapshot) }
     }
 
     private suspend fun updateFiles() {

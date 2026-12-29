@@ -1,6 +1,7 @@
 package cool.hin.memox.data.note
 
 import android.content.Context
+import cool.hin.memox.data.dao.NoteImages
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.Converters
 import cool.hin.memox.data.model.FileAttachment
@@ -81,6 +82,29 @@ object NoteDraftStore {
                 )
             }
             .getOrNull()
+    }
+
+    /** A compression timestamp must not supersede an unsaved draft. Include images that
+     * exist only in the draft, since another note can still share the same file. */
+    internal fun retainImages(context: Context, notes: List<NoteImages>, retained: MutableSet<String>) {
+        val drafts = prefs(context).all
+        if (drafts.isEmpty()) return
+        val rows = notes.associateBy { it.uuid }
+        for ((key, raw) in drafts) {
+            if (raw !is String) continue
+            val note = rows[key]
+            try {
+                val json = JSONObject(raw)
+                if (json.optLong("modifiedAt") <= (note?.modifiedTimestamp ?: 0L)) continue
+                note?.images?.mapTo(retained) { it.localName }
+                json.optJSONArray("images")?.let { images ->
+                    Converters.jsonToFiles(images).mapTo(retained) { it.localName }
+                }
+            } catch (_: org.json.JSONException) {
+                // Like load(), ignore unreadable drafts.
+                continue
+            }
+        }
     }
 
     fun clear(context: Context, key: String) {

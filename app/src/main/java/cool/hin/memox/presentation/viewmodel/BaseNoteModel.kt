@@ -61,7 +61,6 @@ import cool.hin.memox.presentation.viewmodel.preference.MemoXPreferences.Compani
 import cool.hin.memox.presentation.viewmodel.preference.Theme
 import cool.hin.memox.presentation.viewmodel.progress.ExportNotesProgress
 import cool.hin.memox.utils.ActionMode
-import cool.hin.memox.utils.Cache
 import cool.hin.memox.utils.MIME_TYPE_JSON
 import cool.hin.memox.utils.backup.PendingAttachmentsException
 import cool.hin.memox.utils.backup.copyDatabase
@@ -129,8 +128,6 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
     var labels: LiveData<List<Label>> = NotNullLiveData(mutableListOf())
     var folders: LiveData<List<NoteFolder>> = NotNullLiveData(mutableListOf())
     var reminders: LiveData<List<NoteReminder>> = NotNullLiveData(mutableListOf())
-    private var allNotes: LiveData<List<BaseNote>>? = NotNullLiveData(mutableListOf())
-    private var allNotesObserver: Observer<List<BaseNote>>? = null
     var baseNotes: Content? = Content(MutableLiveData(), ::transform)
     var deletedNotes: Content? = Content(MutableLiveData(), ::transform)
     var archivedNotes: Content? = Content(MutableLiveData(), ::transform)
@@ -207,11 +204,6 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
         labels = labelDao.getAll()
         folders = folderDao.getAll()
         //        colors = baseNoteDao.getAllColorsAsync()
-
-        allNotesObserver?.let { allNotes?.removeObserver(it) }
-        allNotesObserver = Observer { list -> Cache.list = list }
-        allNotes = baseNoteDao.getAllAsync()
-        allNotes!!.observeForever(allNotesObserver!!)
 
         // Initialise deferred data sources BEFORE registering preference observers. Those
         // observers call initBaseNotes() synchronously on registration; if that path throws,
@@ -429,7 +421,7 @@ class BaseNoteModel(private val app: Application) : AndroidViewModel(app) {
     /** 与同步、备份和存储迁移串行，避免旧图在读取过程中消失。 */
     suspend fun compressExistingImages(onProgress: ((Int, Int) -> Unit)? = null): Int =
         cool.hin.memox.data.sync.V2SyncService.withWriter {
-            MemoXDatabase.getDatabase(app, observePreferences = false).value.compressNoteImages(imageRoot, onProgress)
+            MemoXDatabase.getDatabase(app, observePreferences = false).value.compressNoteImages(app, onProgress)
         }
 
     /**

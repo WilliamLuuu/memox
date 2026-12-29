@@ -105,6 +105,12 @@
     <string name="sync_download_attachments">正在下载附件…</string>
     <string name="sync_pending_attachments">部分附件仍在云端，请检查网络和当前同步账号。</string>
     <string name="sync_need_local_attachments">请先下载全部附件。可在同步管理中关闭按需下载，再使用原账号同步。</string>
+    <string name="compress_existing_images_title">压缩已有图片</string>
+    <string name="compress_existing_images_message">开启后会对大于 1 MB 且符合条件的本地图片压缩一次。加密笔记、编辑器和未保存草稿正在使用的图片会跳过。保存草稿并关闭编辑器后，关闭再打开此开关即可重试。已开启自动同步时，压缩完成后会同步变更。</string>
+    <string name="compress_existing_confirm">压缩会替换原图，画质可能降低。是否继续？</string>
+    <string name="compress_existing_progress">正在压缩已有图片 %1$d/%2$d</string>
+    <string name="compress_existing_done">已压缩 %1$d 张已有图片</string>
+    <string name="compress_existing_none">本次没有压缩图片</string>
     <string name="sync_retry_attachments">重试</string>
     <string name="onedrive_auth_failed">Microsoft 登录失败：%1$s</string>
     <string name="sync_provider_switch_hint">保存或立即同步后，将关闭当前使用的其他同步服务。</string>

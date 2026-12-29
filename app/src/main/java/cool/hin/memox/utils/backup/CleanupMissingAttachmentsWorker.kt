@@ -11,6 +11,7 @@ import androidx.work.WorkerParameters
 import cool.hin.memox.R
 import cool.hin.memox.data.MemoXDatabase
 import cool.hin.memox.data.sync.DeferredAttachments
+import cool.hin.memox.data.sync.V2SyncService
 import cool.hin.memox.data.model.Audio
 import cool.hin.memox.data.model.FileAttachment
 import cool.hin.memox.utils.SUBFOLDER_AUDIOS
@@ -24,7 +25,8 @@ import cool.hin.memox.utils.resolveAttachmentFile
 class CleanupMissingAttachmentsWorker(appContext: Context, params: WorkerParameters) :
     CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    // Do not filter a stale image list after compression has committed and retired its originals.
+    override suspend fun doWork(): Result = V2SyncService.withWriter {
         val ctx = ContextWrapper(applicationContext)
         val database = MemoXDatabase.getDatabase(ctx, observePreferences = false).value
         val dao = database.getBaseNoteDao()
@@ -82,7 +84,7 @@ class CleanupMissingAttachmentsWorker(appContext: Context, params: WorkerParamet
         ctx.log(TAG, "Cleaned up missing attachments from $affectedNotes notes")
 
         postCompletionNotification(removedImages + removedFiles + removedAudios, affectedNotes)
-        return Result.success()
+        Result.success()
     }
 
     private fun postCompletionNotification(totalRemoved: Int, affectedNotes: Int) {
